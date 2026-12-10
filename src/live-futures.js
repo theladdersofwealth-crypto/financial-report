@@ -13,6 +13,8 @@ const links = {gate:'https://www.gate.com/futures/USDT/', binance:'https://www.b
   okx:'https://www.okx.com/trade-swap/'};
 const MINUTE = 60000;
 const DAY = 1440 * MINUTE;
+const KST_MS = 9 * 60 * MINUTE;
+const kstIso = ms => `${new Date(ms + KST_MS).toISOString().slice(0, 19)}+09:00`;
 
 async function providerJson(fetcher, venue, path, parameters) {
   const url = urls[venue] + path + '?' + new URLSearchParams(parameters);
@@ -205,8 +207,7 @@ function candles(rows, period, bucketMinutes, now) {
   const grouped = new Map();
   for (const [time,bar] of [...bars].sort(([a],[b]) => a - b)) {
     const bucket = bucketMinutes ? Math.floor(time/(bucketMinutes*MINUTE))*bucketMinutes*MINUTE : time;
-    const stamp = new Date(bucket).toISOString();
-    const date = daily ? stamp.slice(0,10) : stamp;
+    const date = daily ? new Date(bucket).toISOString().slice(0,10) : kstIso(bucket);
     const earlier = grouped.get(date);
     if (earlier) {
       earlier.high = Math.max(earlier.high,bar.high);
@@ -247,5 +248,5 @@ export async function loadLiveFuturesChart(env, id, period, venue, now = Date.no
   const {data} = await providerJson(env.fetchProvider || fetch, source, path, parameters);
   const bars = candles(candleRows(source,data),period,bucketMinutes,now);
   return {...contractFields(product,source,symbol), status:bars.length ? 'ready' : 'unavailable',
-    observedAt:new Date(now).toISOString(), basis:'거래소 마크 가격 캔들',bars};
+    observedAt:kstIso(now), basis:'거래소 마크 가격 캔들',bars};
 }

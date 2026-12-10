@@ -9,6 +9,7 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { buildImpact } from '../src/impact.js';
 import { enrichAnalysis } from '../src/analysis.js';
 import { suggestInstruments, searchInstrument, searchInstrumentChart } from '../src/instrument-search.js';
+import { loadLiveFuturesChart } from '../src/live-futures.js';
 import { chartSeries, chartPeriod, chartPeriodChange, chartFrequency, candleSeries, minuteFrequencies, intradayMinutes, aggregateIndexMinutes } from '../public/chart-data.js';
 import { fxCurrencies, featuredFxCodes } from '../public/fx-currencies.js';
 import { usFutures, assetFutures, stockFutures, sectorFutures, futuresProducts, futuresPeriods, EXTENDED_FUTURES_REFRESH_MS, FUTURES_FRESHNESS_MS, FUTURES_REFRESH_MS } from '../public/futures-config.js';
@@ -244,5 +245,12 @@ test('frontend upgrades: dark mode, watchlist, FX calculator, bottom nav, and IM
   assert.match(document.querySelector('.market-chart-date').textContent, /2026-12-10 22:34 KST 기준.*21:00~01:00 진행 중/);
   const chartAxes = [...document.querySelectorAll('.market-chart-axis')].map(el => el.textContent).join(' ');
   assert.match(chartAxes, /22:34/);
-  assert.doesNotMatch(document.querySelector('.market-chart-date').textContent + ' ' + chartAxes, /13:30|13:34|12:00/);
+  // Backend loadLiveFuturesChart itself emits KST (+09:00) for intraday bars so even cached clients never show UTC
+  const kstServerChart = await loadLiveFuturesChart({
+    fetchProvider: async () => Response.json([
+      { t: Math.floor(Date.parse('2026-12-10T14:25:00Z') / 1000), o: '7000', h: '7010', l: '6995', c: '7005' },
+    ]),
+  }, 'fut_es', '5min', 'gate', Date.parse('2026-12-10T14:28:00Z'));
+  assert.equal(kstServerChart.bars[0].date, '2026-12-10T23:25:00+09:00');
+  assert.equal(kstServerChart.observedAt, '2026-12-10T23:28:00+09:00');
 });

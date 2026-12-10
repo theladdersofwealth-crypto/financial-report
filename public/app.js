@@ -1230,20 +1230,16 @@ function computeMa(series, period) {
   }
   return out;
 }
-const kstChartParts = new Intl.DateTimeFormat('en-CA', {
-  timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
-  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-});
 function kstPartsOf(dateStr) {
   const raw = String(dateStr || '');
   if (!/(?:Z|[+-]\d{2}:?\d{2})$/.test(raw)) return null;
   const ts = Date.parse(raw);
   if (!Number.isFinite(ts)) return null;
-  const parts = Object.fromEntries(kstChartParts.formatToParts(ts).map(p => [p.type, p.value]));
+  const iso = new Date(ts + 9 * 3600_000).toISOString();
   return {
-    ymd: `${parts.year}-${parts.month}-${parts.day}`,
-    md: `${parts.month}/${parts.day}`,
-    hm: `${parts.hour === '24' ? '00' : parts.hour}:${parts.minute}`,
+    ymd: iso.slice(0, 10),
+    md: `${iso.slice(5, 7)}/${iso.slice(8, 10)}`,
+    hm: iso.slice(11, 16),
   };
 }
 function formatChartTimestamp(dateStr, intraday) {
