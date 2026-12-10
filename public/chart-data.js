@@ -35,8 +35,9 @@ export function aggregateIndexMinutes(rows, minutes) {
       group.high = Math.max(group.high, bar.high);
       group.low = Math.min(group.low, bar.low);
       group.close = group.value = bar.close;
+      group.lastDate = bar.date;
     } else {
-      groups.set(key, {date: key, open: bar.open, high: bar.high, low: bar.low, close: bar.close, value: bar.close});
+      groups.set(key, {date: key, lastDate: bar.date, open: bar.open, high: bar.high, low: bar.low, close: bar.close, value: bar.close});
     }
   }
   return [...groups.values()];

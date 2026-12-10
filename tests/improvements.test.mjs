@@ -219,21 +219,30 @@ test('frontend upgrades: dark mode, watchlist, FX calculator, bottom nav, and IM
   assert.ok(document.querySelector('.fx-calc'));
   assert.match(document.querySelector('.fx-calc-result').textContent, /원/);
 
-  // UTC intraday futures timestamps convert to KST (+9h) on headline, axis, tooltip, and reading bar
-  ctx.fetch = async () => Response.json({
-    status: 'ready', contract: 'SPX500_USDT', source: 'Gate',
-    bars: [
-      { date: '2026-12-10T13:25:00.000Z', open: 7000, high: 7010, low: 6995, close: 7005, value: 7005 },
-      { date: '2026-12-10T13:30:00.000Z', open: 7005, high: 7015, low: 7002, close: 7012, value: 7012 },
-    ],
-  });
+  // UTC intraday futures timestamps convert to KST (+9h) consistently across 5min and 240min timeframes
+  const obsIso = '2026-12-10T13:34:00.000Z';
+  ctx.fetch = async path => {
+    const is4h = String(path).includes('period=240min');
+    return Response.json({
+      status: 'ready', contract: 'SPX500_USDT', source: 'Gate', observedAt: obsIso,
+      bars: is4h ? [
+        { date: '2026-12-10T08:00:00.000Z', open: 6990, high: 7005, low: 6985, close: 7000, value: 7000 },
+        { date: '2026-12-10T12:00:00.000Z', open: 7000, high: 7015, low: 6995, close: 7012, value: 7012 },
+      ] : [
+        { date: '2026-12-10T13:25:00.000Z', open: 7000, high: 7010, low: 6995, close: 7005, value: 7005 },
+        { date: '2026-12-10T13:30:00.000Z', open: 7005, high: 7015, low: 7002, close: 7012, value: 7012 },
+      ],
+    });
+  };
   vm.runInContext('state.demo = false; openIndexChart(futuresRows()[0]);', ctx);
   await new Promise(r => setTimeout(r, 20));
-  const chartDate = document.querySelector('.market-chart-date').textContent;
-  const chartReading = document.querySelector('.market-chart-reading').textContent;
+  assert.match(document.querySelector('.market-chart-date').textContent, /2026-12-10 22:34 KST 기준.*22:30~22:35 진행 중/);
+  assert.match(document.querySelector('.market-chart-reading').textContent, /2026-12-10 22:34 KST 기준/);
+  const btn4h = [...document.querySelectorAll('.market-chart-range')].find(el => el.textContent === '4시간봉');
+  btn4h.click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.match(document.querySelector('.market-chart-date').textContent, /2026-12-10 22:34 KST 기준.*21:00~01:00 진행 중/);
   const chartAxes = [...document.querySelectorAll('.market-chart-axis')].map(el => el.textContent).join(' ');
-  assert.match(chartDate, /2026-12-10 22:30 KST/);
-  assert.match(chartReading, /2026-12-10 22:30 KST/);
-  assert.match(chartAxes, /22:25.*22:30/);
-  assert.doesNotMatch(chartDate + ' ' + chartReading + ' ' + chartAxes, /13:25|13:30/);
+  assert.match(chartAxes, /22:34/);
+  assert.doesNotMatch(document.querySelector('.market-chart-date').textContent + ' ' + chartAxes, /13:30|13:34|12:00/);
 });

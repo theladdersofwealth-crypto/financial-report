@@ -247,5 +247,5 @@ export async function loadLiveFuturesChart(env, id, period, venue, now = Date.no
   const {data} = await providerJson(env.fetchProvider || fetch, source, path, parameters);
   const bars = candles(candleRows(source,data),period,bucketMinutes,now);
   return {...contractFields(product,source,symbol), status:bars.length ? 'ready' : 'unavailable',
-    basis:'거래소 마크 가격 캔들',bars};
+    observedAt:new Date(now).toISOString(), basis:'거래소 마크 가격 캔들',bars};
 }

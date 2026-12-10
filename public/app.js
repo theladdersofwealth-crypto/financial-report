@@ -1256,6 +1256,19 @@ function formatChartTimestamp(dateStr, intraday) {
   }
   return raw;
 }
+function formatCandleRange(dateStr, minutes) {
+  const kst = kstPartsOf(dateStr);
+  if (!kst || !Number.isFinite(minutes)) return null;
+  const startMs = Date.parse(dateStr);
+  if (!Number.isFinite(startMs)) return null;
+  const endKst = kstPartsOf(new Date(startMs + minutes * 60_000).toISOString());
+  return endKst ? `${kst.hm}~${endKst.hm}` : kst.hm;
+}
+function isFormingCandle(dateStr, minutes, nowMs) {
+  if (!Number.isFinite(minutes) || !Number.isFinite(nowMs)) return false;
+  const startMs = Date.parse(dateStr);
+  return Number.isFinite(startMs) && nowMs >= startMs - 5000 && nowMs < startMs + minutes * 60_000;
+}
 function formatAxisTick(dateStr, intraday, timeframe, multiDay = false) {
   const raw = String(dateStr || '');
   if (intraday) {
@@ -1385,11 +1398,26 @@ function openIndexChart(quote) {
         const last=series.at(-1);
         const changeText=change===null ? '기간 변동률 산출 불가' :
           `${change>0?'+':''}${change.toFixed(2)}% (첫 ${observationLabel} 대비)`;
+        const obsIso = future ? (futureFrame?.observedAt || quote.observedAt || null) : null;
+        const obsMs = obsIso ? Date.parse(obsIso) : Number.NaN;
+        const lastForming = Boolean(last && intraday && future && isFormingCandle(last.date, minutes, obsMs));
+        const lastRange = last && intraday ? formatCandleRange(last.date, minutes) : null;
+        let lastDateText = '해당 주기의 관측값 없음';
+        if (last) {
+          if (intraday && lastForming && obsIso) {
+            lastDateText = `${formatChartTimestamp(obsIso, true)} 기준 · ${label} (${lastRange} 진행 중)`;
+          } else if (intraday && domestic && last.lastDate) {
+            const actualStamp = formatChartTimestamp(last.lastDate, true);
+            lastDateText = lastRange && minutes > 1 ? `${actualStamp} · ${label} (${lastRange})` : `${actualStamp} · ${label} ${observationLabel}`;
+          } else {
+            lastDateText = `${formatChartTimestamp(last.date, intraday)} · ${currency ? observationLabel : `${label} ${observationLabel}`}`;
+          }
+        }
         headline.replaceChildren(
           E('div',{},
             E('strong',{class:'market-chart-current'},last ?
               `${last.value.toLocaleString('ko-KR',{maximumFractionDigits:2})} ${quote.unit||'pt'}`:'—'),
-            E('p',{class:'market-chart-date'},last ? `${formatChartTimestamp(last.date, intraday)} · ${currency ? observationLabel : `${label} ${observationLabel}`}`:'해당 주기의 관측값 없음')),
+            E('p',{class:'market-chart-date'},lastDateText)),
           E('span',{class:`market-chart-change ${changeClass(change)}`},changeText));
         if (!series.length || (!candleMode && series.length<2)) {
           plot.append(E('div',{class:'market-chart-empty'}, future ? (futureFrame ? '거래소에서 해당 주기의 마크 가격 봉을 기다리는 중입니다.' : '선물 봉을 불러오는 중입니다.') : searchedStock ? (stockStatus === 'loading' ? '일봉 차트를 불러오는 중입니다.' : '해당 종목의 일봉 차트 데이터를 확인하지 못했습니다.') : candleMode ?
@@ -1456,9 +1484,13 @@ function openIndexChart(quote) {
             ? [0, Math.floor((series.length-1)*0.33), Math.floor((series.length-1)*0.66), series.length-1]
             : [0, Math.floor((series.length-1)/2), series.length-1];
           [...new Set(labelIndices)].forEach((i, idx, arr)=>{
+            const isLastTick = idx === arr.length - 1;
+            const tickDate = isLastTick && lastForming && obsIso ? obsIso
+              : isLastTick && intraday && domestic && series[i].lastDate ? series[i].lastDate
+              : series[i].date;
             draw('text',{x:xx(i),y:dims.h-10,
-              'text-anchor':idx===0?'start':idx===arr.length-1?'end':'middle',
-              class:'market-chart-axis'},formatAxisTick(series[i].date, intraday, activeTimeframe, multiDay));
+              'text-anchor':idx===0?'start':isLastTick?'end':'middle',
+              class:'market-chart-axis'},formatAxisTick(tickDate, intraday, activeTimeframe, multiDay));
           });
           const vertical=draw('line',{class:'market-chart-crosshair'});
           const horizontal=draw('line',{class:'market-chart-crosshair-h'});
@@ -1481,14 +1513,25 @@ function openIndexChart(quote) {
             for(const [key,value] of Object.entries({x1:x,x2:x,y1:dims.top,y2:dims.h-dims.bottom}))vertical.setAttribute(key,String(value));
             for(const [key,value] of Object.entries({x1:dims.left,x2:dims.w-dims.right,y1:y,y2:y}))horizontal.setAttribute(key,String(value));
             dot.setAttribute('cx',String(x));dot.setAttribute('cy',String(y));
-            const tipLabel = `${formatAxisTick(bar.date, intraday, activeTimeframe, multiDay)} · ${formatPrice(bar.value)}`;
+            const isLast = i === series.length - 1;
+            const forming = Boolean(isLast && lastForming);
+            const barRange = intraday ? formatCandleRange(bar.date, minutes) : null;
+            const kstBar = intraday ? kstPartsOf(bar.date) : null;
+            const tipTime = forming && obsIso
+              ? `${formatAxisTick(obsIso, true, activeTimeframe, false)} (${barRange})`
+              : formatAxisTick(bar.date, intraday, activeTimeframe, multiDay);
+            const tipLabel = `${tipTime} · ${formatPrice(bar.value)}`;
             tipText.textContent = tipLabel;
             const tipW = Math.max(88, tipLabel.length * 6.8 + 16);
             const tipX = Math.max(dims.left, Math.min(dims.w - dims.right - tipW, x - tipW / 2));
             const tipY = Math.max(2, y - 30 < dims.top ? y + 10 : y - 30);
             tipRect.setAttribute('x', String(tipX)); tipRect.setAttribute('y', String(tipY)); tipRect.setAttribute('width', String(tipW));
             tipText.setAttribute('x', String(tipX + 8)); tipText.setAttribute('y', String(tipY + 15));
-            const barStamp = formatChartTimestamp(bar.date, intraday);
+            const barStamp = forming && obsIso
+              ? `${formatChartTimestamp(obsIso, true)} 기준 (${barRange} 봉 진행 중)`
+              : intraday && kstBar && barRange
+                ? `${kstBar.ymd} ${barRange} KST`
+                : formatChartTimestamp(bar.date, intraday);
             reading.textContent=candleMode ?
               `${barStamp} · 시 ${formatPrice(bar.open)} / 고 ${formatPrice(bar.high)} / 저 ${formatPrice(bar.low)} / 종 ${formatPrice(bar.close)} ${quote.unit||'pt'}` :
               `${barStamp} · ${observationLabel} ${formatPrice(bar.value)} ${quote.unit||'pt'}`;
