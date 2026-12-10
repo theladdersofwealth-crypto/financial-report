@@ -680,7 +680,7 @@ export async function collectMarket(env, backup = [], lastGood = [], requestLimi
   ]);
   const [treasury, nasdaq, nvda, publicKorea] = await Promise.all([
     treasuryFallback(initialQuotes, readURL), nasdaqIndexFallback(initialQuotes, session, readURL),
-    nasdaqClosingQuote({id: 'nvda', name: '엔비디아', group: 'equity', unit: ' USD', basis: '미국 정규장 종가'},
+    nasdaqClosingQuote({id: 'nvda', name: '엔비디아', group: 'equity', unit: 'USD', basis: '미국 정규장 종가'},
       'NVDA', session, readURL, [], 'stocks'),
     publicEcosFallback([...initialQuotes, ...kis, ...macro], readURL),
   ]);
@@ -808,7 +808,10 @@ async function loadOrRefresh(env, force) {
       catch { /* Public build data remains available. */ }
     }
     lastGood = (lastGood || []).filter(quote => canRestoreQuote(quote, Date.now()));
-    const data = await collectMarket(env, deploymentSnapshot, lastGood);
+    const configuredBudget = Number(env?.PROVIDER_REQUEST_BUDGET);
+    const requestLimit = Number.isInteger(configuredBudget) && configuredBudget >= 10 && configuredBudget <= 500
+      ? configuredBudget : FREE_PLAN_PROVIDER_REQUESTS;
+    const data = await collectMarket(env, deploymentSnapshot, lastGood, requestLimit);
     const nextGood = new Map(lastGood.map(quote => [quote.id, quote]));
     for (const quote of [...data.quotes, data.usSession.company].filter(isFreshQuote)) {
       const prior = nextGood.get(quote.id);

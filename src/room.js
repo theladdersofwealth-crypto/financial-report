@@ -79,9 +79,15 @@ function validateNickname(value) {
   if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,23}$/u.test(name)) throw new ApiError(400, '닉네임은 한글·영문·숫자 등 1~24자로 입력해 주세요.');
   return name;
 }
+function expandIpv6(ip) {
+  if (!ip.includes('::')) return ip.split(':');
+  const [left, right] = ip.split('::');
+  const l = left ? left.split(':') : [], r = right ? right.split(':') : [];
+  return [...l, ...Array(Math.max(0, 8 - l.length - r.length)).fill('0'), ...r];
+}
 function clientNetwork(request) {
-  const ip = request.headers.get('CF-Connecting-IP') || 'local';
-  return ip.includes(':') ? ip.split(':').slice(0,4).join(':') : ip.split('.').slice(0,3).join('.');
+  const ip = (request.headers.get('CF-Connecting-IP') || 'local').trim();
+  return ip.includes(':') ? expandIpv6(ip).slice(0, 4).map(h => h.padStart(4, '0')).join(':') : ip.split('.').slice(0, 3).join('.');
 }
 function validatePassword(value) {
   if (typeof value !== 'string' || value.length < 10 || value.length > 128) throw new ApiError(400, '비밀번호는 10~128자로 입력해 주세요.');
@@ -235,10 +241,15 @@ export class DeskRoom {
 
   online() {
     const now = Date.now(), map = new Map();
+    const sessionCache = new Map();
     for (const socket of this.sockets()) {
       const a = this.attachment(socket);
       if (!a || now - a.lastBeat > PRESENCE_MS) continue;
-      const user = this.sessionByHash(a.sessionHash);
+      let user = sessionCache.get(a.sessionHash);
+      if (user === undefined) {
+        user = this.sessionByHash(a.sessionHash);
+        sessionCache.set(a.sessionHash, user);
+      }
       if (!user || user.must_change_password) continue;
       const existing = map.get(user.id);
       map.set(user.id, { id: user.id, name: user.name, active: !!(existing?.active || (a.visible && a.active)) });
@@ -279,16 +290,27 @@ export class DeskRoom {
     return this.rows('SELECT id,user_id AS userId,name,text,created_at AS createdAt FROM messages ORDER BY created_at DESC LIMIT 100').reverse().map(row => ({ ...row, createdAt: new Date(row.createdAt).toISOString() }));
   }
 
-  broadcastState() {
+  broadcastState(includeMessages = false) {
     const online = this.online();
-    this.broadcast({ type: 'state', online, count: online.length, threshold: this.threshold(), messages: this.history() });
+    const payload = includeMessages
+      ? { type: 'state', online, count: online.length, threshold: this.threshold(), messages: this.history() }
+      : { type: 'state', online, count: online.length, threshold: this.threshold() };
+    this.broadcast(payload);
   }
 
   broadcast(value) {
     const data = JSON.stringify(value);
+    const sessionCache = new Map();
     for (const socket of this.sockets()) {
       const a = this.attachment(socket);
-      const user = a && this.sessionByHash(a.sessionHash);
+      let user = null;
+      if (a) {
+        user = sessionCache.get(a.sessionHash);
+        if (user === undefined) {
+          user = this.sessionByHash(a.sessionHash);
+          sessionCache.set(a.sessionHash, user);
+        }
+      }
       if (!user || user.must_change_password) { try { socket.close(4001, '로그인이 필요합니다.'); } catch {} continue; }
       try { socket.send(data); } catch { try { socket.close(1011, '연결을 다시 시도해 주세요.'); } catch {} }
     }
@@ -366,7 +388,7 @@ export class DeskRoom {
         if(!(await verifyPassword(pin,user.password_hash))) throw new ApiError(401,'현재 PIN이 올바르지 않습니다.');
         const currentUser = this.sessionByHash(sessionHash);
         if (!currentUser || currentUser.password_hash !== user.password_hash) throw new ApiError(401, '인증 정보가 변경되었습니다. 다시 로그인해 주세요.');
-        this.sql.exec('UPDATE users SET birth_ymd=COALESCE(?,birth_ymd),gender=?,age=? WHERE id=?', birth6, gender, age, user.id);
+        this.sql.exec('UPDATE users SET birth_ymd=?,gender=?,age=? WHERE id=?', birth6, gender, age, user.id);
         return result({user:selfUser(this.one('SELECT * FROM users WHERE id=?',user.id))});
       }
       if (path === '/api/password' && method === 'POST') {
@@ -396,7 +418,14 @@ export class DeskRoom {
         this.ctx.acceptWebSocket(server);
         this.sql.exec('UPDATE sessions SET accounted_at=?,last_seen=? WHERE id=?', now, now, sessionHash);
         await this.ensureAlarm();
-        this.broadcastState();
+        const online = this.online();
+        const threshold = this.threshold();
+        try { server.send(JSON.stringify({ type: 'state', online, count: online.length, threshold, messages: this.history() })); } catch {}
+        const presenceJson = JSON.stringify({ type: 'state', online, count: online.length, threshold });
+        for (const other of this.sockets()) {
+          if (other === server) continue;
+          try { other.send(presenceJson); } catch {}
+        }
         return new Response(null, { status: 101, webSocket: client });
       }
       if (path === '/api/settings' && method === 'GET') return result({ chatThreshold: this.threshold() });
@@ -454,8 +483,16 @@ export class DeskRoom {
           const data = await jsonBody(request);
           if (!Number.isInteger(data.chatThreshold) || data.chatThreshold < 1 || data.chatThreshold > 100) throw new ApiError(400, '채팅 기준 인원은 1~100명으로 설정해 주세요.');
           this.sql.exec("UPDATE settings SET value=? WHERE key='chatThreshold'", String(data.chatThreshold));
-          this.broadcastState();
+          this.broadcastState(false);
           return result({ chatThreshold: this.threshold() });
+        }
+        const msgMatch = path.match(/^\/api\/admin\/messages\/([a-f0-9-]{36})$/);
+        if (msgMatch && method === 'DELETE') {
+          const existing = this.one('SELECT id FROM messages WHERE id=?', msgMatch[1]);
+          if (!existing) throw new ApiError(404, '메시지를 찾을 수 없습니다.');
+          this.sql.exec('DELETE FROM messages WHERE id=?', msgMatch[1]);
+          this.broadcast({ type: 'message_deleted', id: msgMatch[1] });
+          return result({ ok: true, id: msgMatch[1] });
         }
       }
       throw new ApiError(404, '요청한 기능을 찾을 수 없습니다.');
@@ -476,11 +513,15 @@ export class DeskRoom {
       try { data = JSON.parse(raw); } catch { throw new ApiError(400, '메시지 형식이 올바르지 않습니다.'); }
       const now = Date.now();
       if (data.type === 'heartbeat') {
+        const nextVisible = data.visible === true, nextActive = data.active === true;
+        const wasActive = Boolean(a.visible && a.active);
+        const nowActive = Boolean(nextVisible && nextActive);
+        const wasStale = now - a.lastBeat > PRESENCE_MS;
         this.accountSession(a.sessionHash, now);
-        socket.serializeAttachment({ ...a, lastBeat: now, visible: data.visible === true, active: data.active === true });
+        socket.serializeAttachment({ ...a, lastBeat: now, visible: nextVisible, active: nextActive });
         this.sql.exec('UPDATE users SET last_seen=? WHERE id=?', now, user.id);
         await this.ensureAlarm();
-        this.broadcastState();
+        if (wasActive !== nowActive || wasStale) this.broadcastState(false);
       } else if (data.type === 'chat') {
         if (now - a.lastBeat > PRESENCE_MS) throw new ApiError(409, '접속 상태를 확인한 후 다시 보내 주세요.');
         if (typeof data.text !== 'string' || !data.text.trim() || data.text.trim().length > 2000) throw new ApiError(400, '메시지는 1~2,000자로 입력해 주세요.');
@@ -510,10 +551,12 @@ export class DeskRoom {
   async alarm() {
     await this.ready;
     const now = Date.now(), sessionIds = new Set();
+    let closedAny = false;
     for (const socket of this.sockets()) {
       const a = this.attachment(socket);
       if (a) sessionIds.add(a.sessionHash);
       if (!a || now - a.lastBeat > PRESENCE_MS || !this.sessionByHash(a.sessionHash)) {
+        closedAny = true;
         try { socket.close(4000, '접속 상태를 다시 확인해 주세요.'); } catch {}
       }
     }
@@ -523,7 +566,7 @@ export class DeskRoom {
     this.sql.exec('DELETE FROM messages WHERE created_at<?', now - 30 * 24 * 60 * 60 * 1000);
     this.sql.exec('DELETE FROM user_usage WHERE day<?', Math.floor(now / (24 * 60 * 60 * 1000)) * 24 * 60 * 60 * 1000 - 90 * 24 * 60 * 60 * 1000);
     this.sql.exec('DELETE FROM throttle WHERE started_at<?', now - 24 * 60 * 60 * 1000);
-    this.broadcastState();
+    if (closedAny) this.broadcastState(false);
     await this.ctx.storage.setAlarm(now + (this.sockets().length ? 30_000 : 24 * 60 * 60 * 1000));
   }
 }

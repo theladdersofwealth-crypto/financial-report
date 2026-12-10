@@ -26,9 +26,11 @@ function dateOf(s) {
   return Number.isFinite(Date.parse(result + 'T00:00:00Z')) &&
     new Date(result + 'T00:00:00Z').toISOString().slice(0,10) === result ? result : null;
 }
+function todayKstIso() {
+  return new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+}
 function todayKst() {
-  const parts = new Intl.DateTimeFormat('en-CA', {timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
-  return parts.replace(/\D/g, '');
+  return todayKstIso().replace(/\D/g, '');
 }
 function fromKstDaysAgo(days) {
   const now = new Date(Date.now()-days*86400000);
@@ -164,7 +166,7 @@ function indexCandles(rows) {
     const high = val(row?.bstp_nmix_hgpr);
     const low = val(row?.bstp_nmix_lwpr);
     const close = val(row?.bstp_nmix_prpr);
-    if (!date || date > new Date().toISOString().slice(0,10)
+    if (!date || date > todayKstIso()
       || [open,high,low,close].some(v => v === null || v <= 0)
       || low > high || low > Math.min(open,close) || high < Math.max(open,close)) continue;
     observations.set(date, {date,open,high,low,close});
@@ -431,7 +433,7 @@ async function overseasIndexQuote(env,token,id,code) {
     open:val(row?.ovrs_nmix_oprc),high:val(row?.ovrs_nmix_hgpr),
     low:val(row?.ovrs_nmix_lwpr),
   })).filter(row=>row.date&&row.value!==null&&row.value>0
-    && row.date<=new Date().toISOString().slice(0,10))
+    && row.date<=todayKstIso())
     .sort((a,b)=>a.date.localeCompare(b.date));
   if(!history.length) return null;
   const last=history.at(-1),prev=history.at(-2);
@@ -499,7 +501,7 @@ function rateQuoteByName(rows,id,years) {
   }).map(row=>{
     const rate=val(row?.bond_mnrt_prpr);
     const date=dateOf(row?.stck_bsop_date);
-    if(!date||date>new Date().toISOString().slice(0,10)
+    if(!date||date>todayKstIso()
       || rate===null||rate<=0||rate>=25)return null;
     return {date,value:rate};
   }).filter(Boolean).sort((a,b)=>a.date.localeCompare(b.date));
@@ -554,7 +556,7 @@ function overseasIndexQuoteFromResponse(data) {
   const history=(Array.isArray(data?.output2)?data.output2:[]).map(row=>({
     date:dateOf(row?.stck_bsop_date),value:val(row?.ovrs_nmix_prpr),
   })).filter(x=>x.date&&x.value!==null&&x.value>0&&
-    x.date<=new Date().toISOString().slice(0,10)).sort((a,b)=>a.date.localeCompare(b.date));
+    x.date<=todayKstIso()).sort((a,b)=>a.date.localeCompare(b.date));
   if(!history.length)return null;
   const last=history.at(-1),prev=history.at(-2);
   const age=Date.now()-Date.parse(last.date+'T23:59:59-04:00');
@@ -655,6 +657,54 @@ export async function lookupKisInstrument(env, market, symbol, requestedExchange
     };
   }
   return null;
+}
+
+/**
+ * Read-only daily OHLC candle lookup for individual KR or US equities.
+ * Used when a member clicks chart on a searched stock. Never fabricates bars.
+ */
+export async function lookupKisInstrumentChart(env, market, symbol, requestedExchange = '') {
+  if (!kisConfigured(env)) return { status: 'unavailable', bars: [] };
+  const token = await tokenFor(env);
+  if (!token) return { status: 'unavailable', bars: [] };
+  if (market === 'KR' && /^[0-9]{6}$/.test(symbol)) {
+    const data = await kisGet(env, token, '/uapi/domestic-stock/v1/quotations/inquire-daily-itemchartprice',
+      'FHKST03010100', {
+        FID_COND_MRKT_DIV_CODE: 'J', FID_INPUT_ISCD: symbol,
+        FID_INPUT_DATE_1: fromKstDaysAgo(210), FID_INPUT_DATE_2: todayKst(),
+        FID_PERIOD_DIV_CODE: 'D', FID_ORG_ADJ_PRC: '0',
+      });
+    const rows = Array.isArray(data?.output2) ? data.output2 : [];
+    const seen = new Map();
+    for (const row of rows) {
+      const date = dateOf(row?.stck_bsop_date);
+      const open = val(row?.stck_oprc), high = val(row?.stck_hgpr), low = val(row?.stck_lwpr), close = val(row?.stck_clpr);
+      if (!date || date > todayKstIso() || [open, high, low, close].some(v => v === null || v <= 0)
+          || low > high || low > Math.min(open, close) || high < Math.max(open, close)) continue;
+      seen.set(date, { date, open, high, low, close, value: close });
+    }
+    const bars = [...seen.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-150);
+    return { status: bars.length ? 'ready' : 'unavailable', market: 'KR', symbol, unit: 'KRW', basis: 'KIS 국내주식 일봉 OHLC', bars };
+  }
+  if (market === 'US' && /^[A-Z][A-Z0-9.\-]{0,10}$/.test(symbol)) {
+    const exchanges = requestedExchange && ['NAS', 'NYS', 'AMS'].includes(requestedExchange) ? [requestedExchange] : ['NAS', 'NYS', 'AMS'];
+    for (const exchange of exchanges) {
+      const data = await kisGet(env, token, '/uapi/overseas-price/v1/quotations/dailyprice',
+        'HHDFS76240000', { AUTH: '', EXCD: exchange, SYMB: symbol, GUBN: '0', BYMD: todayKst(), MODP: '1' });
+      const rows = Array.isArray(data?.output2) ? data.output2 : [];
+      const seen = new Map();
+      for (const row of rows) {
+        const date = dateOf(row?.xymd);
+        const open = val(row?.open), high = val(row?.high), low = val(row?.low), close = val(row?.clos);
+        if (!date || date > todayKstIso() || [open, high, low, close].some(v => v === null || v <= 0)
+            || low > high || low > Math.min(open, close) || high < Math.max(open, close)) continue;
+        seen.set(date, { date, open, high, low, close, value: close });
+      }
+      const bars = [...seen.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-150);
+      if (bars.length) return { status: 'ready', market: 'US', symbol, exchange, unit: 'USD', basis: 'KIS 해외주식 일봉 OHLC', bars };
+    }
+  }
+  return { status: 'unavailable', bars: [] };
 }
 
 const futuresBase = '/uapi/overseas-futureoption/v1/quotations/';

@@ -4,14 +4,72 @@ import {usFutures, assetFutures, stockFutures, sectorFutures, futuresProducts, f
   EXTENDED_FUTURES_REFRESH_MS, FUTURES_FRESHNESS_MS, FUTURES_REFRESH_MS} from './futures-config.js';
 
 const app = document.querySelector('#app');
+function readStore(key, fallback) {
+  try {
+    if (typeof localStorage === 'undefined') return fallback;
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch { return fallback; }
+}
+function writeStore(key, value) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, JSON.stringify(value));
+  } catch {}
+}
+function preferredTheme() {
+  const saved = readStore('marketdesk_theme_v1', null);
+  if (saved === 'light' || saved === 'dark') return saved;
+  try { return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'; } catch { return 'light'; }
+}
+function applyTheme(theme) {
+  state.theme = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement?.setAttribute('data-theme', state.theme);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', state.theme === 'dark' ? '#0b121e' : '#14283f');
+  writeStore('marketdesk_theme_v1', state.theme);
+  const btn = document.querySelector('.theme-toggle');
+  if (btn) {
+    const label = state.theme === 'dark' ? '라이트 모드로 전환' : '다크 모드로 전환';
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.replaceChildren(icon(state.theme === 'dark' ? 'sun' : 'moon'));
+  }
+}
+function toggleTheme() { applyTheme(state.theme === 'dark' ? 'light' : 'dark'); }
+
 const state = {
   user: null, demo: false, status: null, view: 'overview', horizon: 'day',
+  theme: 'light', watchlist: readStore('marketdesk_watchlist_v1', []), recentSearches: readStore('marketdesk_recent_v1', []),
+  calendarImportance: 0, fxCalcCode: 'USD', fxCalcAmount: '100', fxCalcReverse: false, chartShowMa: true,
   market: null, koreaQuotes: [], futuresQuotes: {}, futuresIssue: {}, marketFilter: '전체', marketSearch: '', fxRegion: '전체', fxSearch: '', users: [], activity: null,
   instrumentMarket: 'KR', instrumentQuery: '', instrumentResult: null, instrumentLoading: false,
   online: [], onlineCount: 0, threshold: 2, messages: [], chatDraft: '',
   ws: null, connected: false, reconnect: null, lastActivity: Date.now(),
   chatOpen: false, menuOpen: false, loading: false, sessionGeneration: 0,
 };
+applyTheme(preferredTheme());
+
+function isWatched(id) { return state.watchlist.some(item => item.id === id); }
+function toggleWatch(item) {
+  if (!item?.id) return;
+  const idx = state.watchlist.findIndex(x => x.id === item.id);
+  if (idx >= 0) {
+    state.watchlist.splice(idx, 1);
+    toast(`${item.name || item.id} 관심종목에서 해제했습니다.`);
+  } else {
+    if (state.watchlist.length >= 15) { toast('관심종목은 최대 15개까지 등록할 수 있습니다.', true); return; }
+    state.watchlist.unshift({ id: item.id, name: item.name || item.symbol || item.id, market: item.market || null, symbol: item.symbol || null, unit: item.unit || '' });
+    toast(`${item.name || item.id} 관심종목에 추가했습니다.`);
+  }
+  writeStore('marketdesk_watchlist_v1', state.watchlist);
+  refreshWatchlistUI();
+}
+function addRecentSearch(market, symbol, name) {
+  if (!market || !symbol) return;
+  const next = [{ market, symbol, name: name || symbol }, ...state.recentSearches.filter(x => !(x.market === market && x.symbol === symbol))].slice(0, 8);
+  state.recentSearches = next;
+  writeStore('marketdesk_recent_v1', next);
+}
 
 const paths = {
   grid: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
@@ -35,6 +93,12 @@ const paths = {
   plus: 'M12 5v14 M5 12h14', external: 'M14 3h7v7 M21 3l-11 11 M10 3H3v18h18v-7',
   logout: 'M9 3H3v18h6 M10 12h12 M17 7l5 5-5 5',
   check: 'm5 12 4 4L19 6', brief: 'M4 3h16v18H4z M8 7h8 M8 11h8 M8 15h5',
+  sun: 'M12 3v2 M12 19v2 M4.93 4.93l1.41 1.41 M17.66 17.66l1.41 1.41 M3 12h2 M19 12h2 M4.93 19.07l1.41-1.41 M17.66 6.34l1.41-1.41 M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8z',
+  moon: 'M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z',
+  star: 'M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z',
+  copy: 'M9 9h11v11H9z M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1',
+  swap: 'M7 16V4m0 0L3 8m4-4 4 4 M17 8v12m0 0 4-4m-4 4-4-4',
+  trash: 'M3 6h18 M8 6V4h8v2 M19 6l-1 14H6L5 6',
 };
 
 function E(tag, props = {}, ...children) {
@@ -340,6 +404,31 @@ function enterDemo() {
   state.messages = [{id: 'demo-m1', name: '예시 회원 A', text: '화면 체험에 오신 것을 환영합니다. 이 대화와 접속자는 모두 가상 예시입니다.', createdAt: null}, {id: 'demo-m2', name: '예시 회원 B', text: '메시지를 남겨보세요. 전송 내용은 현재 브라우저 안에서만 보이고 서버에 저장되지 않습니다.', createdAt: null}];
   state.users = [{...state.user, createdAt: null, disabled: false}, {id: 'demo-a', username: 'sample_a', name: '예시 회원 A', role: 'member', disabled: false, mustChangePassword: true}, {id: 'demo-b', username: 'sample_b', name: '예시 회원 B', role: 'member', disabled: false, mustChangePassword: false}];
   state.activity = {sessions: state.users.map((user, i) => ({id: `demo-session-${i}`, name: user.name, username: user.username, active: true, loginAt: null, lastSeen: null, connectedSeconds: 1080, activeSeconds: 680})), totals: state.users.map(user => ({userId: user.id, name: user.name, username: user.username, loginCount: 1, connectedSeconds: 1080, activeSeconds: 680, lastSeen: null}))};
+  const nowIso = new Date().toISOString();
+  state.futuresQuotes = {
+    indices: [
+      {id:'fut_es', name:'S&P 500', group:'futures', unit:'USDT', value:6024.5, change:0.84, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'fut_nq', name:'나스닥100', group:'futures', unit:'USDT', value:21480.25, change:1.22, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'fut_ym', name:'다우', group:'futures', unit:'USDT', value:44120.0, change:0.42, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'fut_rty', name:'러셀2000', group:'futures', unit:'USDT', value:2362.4, change:0.95, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+    ],
+    extended: [
+      {id:'wti', name:'WTI', group:'energy', unit:'USDT', value:72.85, change:1.06, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'brent', name:'브렌트유', group:'energy', unit:'USDT', value:76.40, change:0.91, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'gold', name:'금', group:'metals', unit:'USDT', value:2681.40, change:0.67, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'silver', name:'은', group:'metals', unit:'USDT', value:31.24, change:1.12, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'btc', name:'비트코인', group:'crypto', unit:'USDT', value:97320, change:2.45, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'eth', name:'이더리움', group:'crypto', unit:'USDT', value:3640.5, change:1.82, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'stock_nvda', name:'엔비디아', group:'us-stock', unit:'USDT', value:138.24, change:3.12, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'stock_aapl', name:'애플', group:'us-stock', unit:'USDT', value:228.42, change:1.18, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'stock_msft', name:'마이크로소프트', group:'us-stock', unit:'USDT', value:421.84, change:0.86, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'stock_tsla', name:'테슬라', group:'us-stock', unit:'USDT', value:342.16, change:-1.42, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'sector_xlk', name:'기술 ETF', group:'us-sector', unit:'USDT', value:236.4, change:1.68, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'sector_xlf', name:'금융 ETF', group:'us-sector', unit:'USDT', value:49.82, change:0.38, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'sector_xle', name:'에너지 ETF', group:'us-sector', unit:'USDT', value:91.15, change:-0.72, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+      {id:'sector_xlv', name:'헬스케어 ETF', group:'us-sector', unit:'USDT', value:144.3, change:-0.18, status:'live', observedAt:nowIso, timestampPrecision:'book'},
+    ],
+  };
   renderDesk();
 }
 
@@ -347,13 +436,91 @@ const navigation = [
   {id: 'overview', title: '마켓데스크', icon: 'grid'},
   {id: 'markets', title: '자산별 시장', english: 'GLOBAL MARKETS', icon: 'globe', subtitle: '주식·금리·외환·원자재·가상자산의 같은 날, 다른 움직임.'},
   {id: 'fx', title: '원화 환율', english: 'EXCHANGE RATES IN KRW', icon: 'globe', subtitle: '국가·여행지·통화 코드로 찾고, 통화를 눌러 일별 환율을 확인하세요.'},
-  {id: 'instrument', title: '개별 종목 검색', english: 'INSTRUMENT SEARCH', icon: 'search', subtitle: '국내 종목코드·미국 주식 티커·바이낸스 USDT 현물 시세를 직접 확인합니다.'},
+  {id: 'instrument', title: '개별 종목 검색', english: 'INSTRUMENT SEARCH', icon: 'search', subtitle: '국내 현물·미국 주식·코인 선물 시세와 차트를 직접 확인합니다.'},
   {id: 'outlooks', title: '기간별 전망', english: 'MARKET PERSPECTIVE', icon: 'chart', subtitle: '오늘부터 3~6개월까지, 근거와 조건을 함께 읽는 시나리오.'},
   {id: 'calendar', title: '경제 일정', english: 'WHAT TO WATCH', icon: 'calendar', subtitle: '시장의 다음 움직임을 바꿀 주요 이벤트를 확인하세요.'},
   {id: 'sources', title: '데이터 연결', icon: 'source'},
   {id: 'users', title: '회원 관리', english: 'MEMBER MANAGEMENT', icon: 'users', admin: true, subtitle: '계정 생성과 접근 권한을 관리합니다.'},
   {id: 'activity', title: '접속 현황', english: 'ACCESS & ACTIVITY', icon: 'activity', admin: true, subtitle: '로그인 세션과 대화방 운영 상태를 확인합니다.'},
 ];
+const VIEW_PATHS = {
+  overview: '/', markets: '/markets', fx: '/fx', instrument: '/instrument',
+  outlooks: '/outlooks', calendar: '/calendar', sources: '/sources', users: '/users', activity: '/activity',
+};
+function viewFromPath(pathname) {
+  const clean = String(pathname || '/').replace(/\/+$/, '') || '/';
+  const match = Object.entries(VIEW_PATHS).find(([, p]) => p === clean);
+  return match ? match[0] : 'overview';
+}
+function railWatchlist() {
+  const box = E('section', {class: 'panel rail-watchlist', id: 'rail-watchlist', 'aria-label': '내 관심종목'});
+  const head = E('div', {class: 'rail-watchlist-head'},
+    E('h3', {}, icon('star'), '관심종목'),
+    E('span', {class: 'tiny muted'}, `${state.watchlist.length}/15`));
+  box.append(head);
+  if (!state.watchlist.length) {
+    box.append(E('p', {class: 'watchlist-empty'}, '지표 카드나 종목 검색의 ★ 버튼을 눌러 나만의 관심종목을 고정해 보세요.'));
+    return box;
+  }
+  const allById = new Map([
+    ...normalizedQuotes().map(q => [q.id, q]),
+    ...futuresRows([...stockFutures, ...sectorFutures]).map(q => [q.id, q]),
+    ...(state.market?.quotes || []).map(q => [q.id, q]),
+  ]);
+  const list = E('ul', {class: 'watchlist-items'});
+  for (const item of state.watchlist) {
+    const live = allById.get(item.id);
+    const valText = live && hasValue(live) ? `${formatValue(live)} ${live.unit || ''}`.trim() : item.symbol || '조회하기';
+    const chg = live && Number.isFinite(live.change) ? formatChange(live) : null;
+    const onOpen = () => {
+      if (live && hasIndexChart(live)) openIndexChart(live);
+      else if (item.market && item.symbol) {
+        state.instrumentMarket = item.market;
+        state.instrumentQuery = item.symbol;
+        navigate('instrument');
+        submitInstrumentSearch();
+      }
+    };
+    list.append(E('li', {class: 'watchlist-row'},
+      E('button', {type: 'button', class: 'watchlist-row-main', onClick: onOpen},
+        E('span', {class: 'watchlist-row-name'}, live?.name || item.name),
+        E('span', {class: 'tiny muted'}, item.symbol || live?.unit || '')),
+      E('div', {class: 'watchlist-row-val'},
+        valText,
+        chg ? E('small', {class: changeClass(live.change)}, chg) : null),
+      E('button', {type: 'button', class: 'watch-pin pinned', title: '관심종목 해제', 'aria-label': `${item.name} 관심종목 해제`,
+        onClick: event => { event.stopPropagation(); toggleWatch(item); }}, icon('close'))));
+  }
+  box.append(list);
+  return box;
+}
+function refreshWatchlistUI() {
+  const current = document.querySelector('#rail-watchlist');
+  if (current) current.replaceWith(railWatchlist());
+  document.querySelectorAll('.watch-pin[data-watch-id]').forEach(btn => {
+    const pinned = isWatched(btn.dataset.watchId);
+    btn.classList.toggle('pinned', pinned);
+    btn.setAttribute('aria-pressed', String(pinned));
+    btn.title = pinned ? '관심종목 해제' : '관심종목 등록';
+  });
+}
+function mobileBottomNav() {
+  const items = [
+    ['overview', '홈', 'grid'],
+    ['markets', '시장', 'globe'],
+    ['instrument', '종목', 'search'],
+    ['fx', '환율', 'swap'],
+    ['outlooks', '전망', 'chart'],
+  ];
+  return E('nav', {class: 'mobile-bottom-nav', 'aria-label': '빠른 이동'},
+    items.map(([id, label, ico]) => E('button', {
+      type: 'button',
+      class: `mobile-bottom-btn ${state.view === id ? 'active' : ''}`,
+      'data-bottom-view': id,
+      'aria-current': state.view === id ? 'page' : 'false',
+      onClick: () => navigate(id),
+    }, icon(ico), label)));
+}
 function renderDesk() {
   document.querySelector('#modal-root').replaceChildren();
   const sidebar = E('aside', {class: 'sidebar', id: 'sidebar', 'aria-label': '주 메뉴'}, brand(), E('p', {class: 'nav-section-title'}, 'YOUR MARKET DESK'));
@@ -375,24 +542,31 @@ function renderDesk() {
     sidebar.append(E('p', {class: 'nav-section-title'}, 'WORKSPACE'), E('nav', {class: 'nav-list', 'aria-label': '관리 메뉴'}, navigation.filter(x => x.admin).map(navButton)));
   }
   sidebar.append(E('div', {class: 'sidebar-bottom'}, E('div', {class: 'sidebar-note'}, E('strong', {}, '숫자 너머의 맥락'), '등락의 이유와 시장 간의 연결을 함께 살펴보세요.'), E('div', {class: 'sidebar-legal'}, 'THE MARKET DESK', E('br'), 'GLOBAL CONTEXT. LOCAL PERSPECTIVE.')));
-  const topbar = E('header', {class: 'topbar'}, E('div', {class: 'topbar-left'}, iconButton('menu', '메뉴 열기', toggleMenu, {class: 'icon-button menu-button'}), E('div', {class: 'breadcrumb'}, E('span', {}, 'Workspace'), E('span', {}, '/'), E('strong', {id: 'breadcrumb-current'}, '시황 데스크'))), E('div', {class: 'topbar-right'}, E('div', {class: 'kst-clock'}, icon('clock'), E('span', {id: 'kst-clock'})), E('div', {class: 'topbar-separator'}), E('button', {type: 'button', class: 'profile-button', onClick: profileModal, 'aria-label': '내 계정 관리'}, E('span', {class: 'avatar'}, String(state.user.name || state.user.username).slice(0, 1)), E('span', {class: 'profile-label'}, state.user.name || state.user.username, E('small', {}, state.demo ? 'DEMO WORKSPACE' : state.user.role === 'admin' ? 'ADMINISTRATOR' : 'MEMBER')), icon('down'))));
+  const themeBtn = E('button', {
+    type: 'button', class: 'icon-button theme-toggle',
+    title: state.theme === 'dark' ? '라이트 모드로 전환' : '다크 모드로 전환',
+    'aria-label': state.theme === 'dark' ? '라이트 모드로 전환' : '다크 모드로 전환',
+    onClick: toggleTheme,
+  }, icon(state.theme === 'dark' ? 'sun' : 'moon'));
+  const topbar = E('header', {class: 'topbar'}, E('div', {class: 'topbar-left'}, iconButton('menu', '메뉴 열기', toggleMenu, {class: 'icon-button menu-button', 'aria-expanded': 'false'}), E('div', {class: 'breadcrumb'}, E('span', {}, 'Workspace'), E('span', {}, '/'), E('strong', {id: 'breadcrumb-current'}, '시황 데스크'))), E('div', {class: 'topbar-right'}, E('div', {class: 'kst-clock'}, icon('clock'), E('span', {id: 'kst-clock'})), themeBtn, E('div', {class: 'topbar-separator'}), E('button', {type: 'button', class: 'profile-button', onClick: profileModal, 'aria-label': '내 계정 관리'}, E('span', {class: 'avatar'}, String(state.user.name || state.user.username).slice(0, 1)), E('span', {class: 'profile-label'}, state.user.name || state.user.username, E('small', {}, state.demo ? 'DEMO WORKSPACE' : state.user.role === 'admin' ? 'ADMINISTRATOR' : 'MEMBER')), icon('down'))));
   const chatEnabled = !state.user.pinLogin;
-  const rail = E('aside', {class: 'desk-rail', id: 'desk-rail', 'aria-label': chatEnabled ? '데스크 대화방' : '데스크 정보'}, railDate(), chatEnabled ? E('div', {class: 'panel chat-panel', id: 'chat-panel'}) : null, railNote());
+  const rail = E('aside', {class: 'desk-rail', id: 'desk-rail', 'aria-label': chatEnabled ? '데스크 대화방' : '데스크 정보'}, railDate(), railWatchlist(), chatEnabled ? E('div', {class: 'panel chat-panel', id: 'chat-panel'}) : null, railNote());
   const main = E('main', {class: 'workspace', id: 'main-content', tabindex: '-1'}, E('div', {id: 'page-header'}), E('div', {class: 'content-layout'}, E('div', {class: 'main-column', id: 'main-column'}), rail), E('footer', {class: 'page-footer'}, '© THE MARKET DESK'));
   const body = E('div', {class: 'shell-body'}, topbar);
   if (state.demo) body.append(E('div', {class: 'demo-banner', role: 'note'}, E('strong', {}, '체험 모드 · 예시 데이터'), E('button', {type: 'button', class: 'text-button', onClick: exitDemo}, '체험 종료', icon('logout'))));
   body.append(main);
-  app.replaceChildren(E('div', {class: 'app-shell'}, sidebar, body));
-  if (chatEnabled) app.append(E('button', {class: 'rail-close-overlay', id: 'chat-overlay', type: 'button', 'aria-label': '대화방 닫기', onClick: () => toggleChat(false)}), E('button', {class: 'chat-toggle', type: 'button', onClick: () => toggleChat(true)}, icon('chat'), '데스크 라운지', E('span', {id: 'chat-toggle-count'}, state.onlineCount)));
+  app.replaceChildren(E('div', {class: 'app-shell'}, sidebar, body), mobileBottomNav());
+  if (chatEnabled) app.append(E('button', {class: 'rail-close-overlay', id: 'chat-overlay', type: 'button', 'aria-label': '대화방 닫기', onClick: () => toggleChat(false)}), E('button', {class: 'chat-toggle', type: 'button', 'aria-expanded': 'false', onClick: () => toggleChat(true)}, icon('chat'), '데스크 라운지', E('span', {id: 'chat-toggle-count'}, state.onlineCount)));
   state.menuOpen = false;
   updateClock(); renderView(); renderChat();
 }
 function navButton(item) {
-  return E('button', {type: 'button', class: `nav-button ${state.view === item.id ? 'active' : ''}`, 'data-view': item.id, onClick: () => navigate(item.id)}, icon(item.icon), item.title);
+  return E('button', {type: 'button', class: `nav-button ${state.view === item.id ? 'active' : ''}`, 'data-view': item.id, 'aria-current': state.view === item.id ? 'page' : 'false', onClick: () => navigate(item.id)}, icon(item.icon), item.title);
 }
 function toggleMenu() {
   state.menuOpen = !state.menuOpen;
   document.querySelector('#sidebar')?.classList.toggle('mobile-open', state.menuOpen);
+  document.querySelector('.menu-button')?.setAttribute('aria-expanded', String(state.menuOpen));
   document.querySelector('.nav-backdrop')?.remove();
   if (state.menuOpen) app.append(E('button', {type: 'button', class: 'nav-backdrop', 'aria-label': '메뉴 닫기', onClick: toggleMenu}));
 }
@@ -400,6 +574,7 @@ function toggleChat(open) {
   state.chatOpen = open;
   document.querySelector('#desk-rail')?.classList.toggle('chat-open', open);
   document.querySelector('#chat-overlay')?.classList.toggle('visible', open);
+  document.querySelector('.chat-toggle')?.setAttribute('aria-expanded', String(open));
   if (open) document.querySelector('#chat-input')?.focus();
 }
 function updateClock() {
@@ -412,13 +587,19 @@ function railDate() {
 function railNote() {
   return E('div', {class: 'rail-note'}, E('p', {class: 'eyebrow'}, 'A NOTE FROM THE DESK'), E('p', {}, E('strong', {}, '같은 상승, 다른 의미.'), E('br'), '금리 하락도 물가 안정과 경기 불안에 따라 해석이 달라집니다. 방향과 함께 이유를 확인하세요.'));
 }
-async function navigate(view) {
+async function navigate(view, pushUrl = true) {
   const item = navigation.find(x => x.id === view);
   if (!item || (item.admin && state.user.role !== 'admin')) return;
   state.view = view;
   if (state.menuOpen) toggleMenu();
+  if (pushUrl && !state.demo && location.protocol !== 'file:' && typeof history !== 'undefined' && history.pushState) {
+    const nextPath = VIEW_PATHS[view] || '/';
+    if (location.pathname !== nextPath) { try { history.pushState({ view }, '', nextPath); } catch {} }
+  }
   document.querySelectorAll('.nav-button').forEach(node => { node.classList.toggle('active', node.dataset.view === view); node.setAttribute('aria-current', node.dataset.view === view ? 'page' : 'false'); });
+  document.querySelectorAll('.mobile-bottom-btn').forEach(node => { node.classList.toggle('active', node.dataset.bottomView === view); node.setAttribute('aria-current', node.dataset.bottomView === view ? 'page' : 'false'); });
   renderView();
+  try { window.scrollTo(0, 0); } catch {}
   if (view === 'users' || view === 'activity') await loadAdmin(view);
   if (view === 'outlooks') await autoRefreshMarket();
   if (view === 'overview' || view === 'markets') autoRefreshKorea();
@@ -468,14 +649,23 @@ function instrumentQuoteResult(result) {
     return E('p', {class:'instrument-search-feedback'}, result?.message || '시세를 확인하지 못했습니다.');
   }
   const book = quote.timestampPrecision === 'book';
+  const watchId = quote.id || `search_${quote.market}_${quote.symbol}`;
+  const pinned = isWatched(watchId);
+  const canOpenChart = hasIndexChart(quote) || Boolean(quote.chartable);
   return E('div', {class:'instrument-result'},
     E('div', {class:'instrument-result-heading'}, E('div', {},
       E('h3', {}, quote.name || quote.symbol), quote.symbol !== quote.name ? E('p', {class:'instrument-code'}, quote.symbol) : null),
-      badge(quote.market === 'KR' ? '현물' : '선물', quote.market === 'KR' ? 'blue' : 'green')),
+      badge(quote.market === 'KR' || quote.provider === 'kis' ? '현물' : '선물', quote.market === 'KR' || quote.provider === 'kis' ? 'blue' : 'green')),
     E('div', {class:'instrument-result-quote'}, E('strong', {}, `${formatValue(quote)} ${quote.unit}`),
       book ? null : E('span', {class:changeClass(quote.change)}, formatChange(quote))),
     E('p', {class:'tiny muted'}, `${quoteStatus(quote)[0]} · ${quoteTimestamp(quote)}`),
-    hasIndexChart(quote) ? B('선물 차트', () => openIndexChart(quote), 'small', 'chart') : null);
+    E('div', {class:'instrument-result-actions'},
+      canOpenChart ? B(quote.chartable ? '일봉 차트' : '선물 차트', () => openIndexChart(quote), 'small', 'chart') : null,
+      B(pinned ? '관심 해제' : '관심 등록', event => {
+        toggleWatch({ id: watchId, name: quote.name || quote.symbol, market: quote.market, symbol: quote.symbol, unit: quote.unit });
+        const nowPinned = isWatched(watchId);
+        event.currentTarget.replaceChildren(icon('star'), nowPinned ? '관심 해제' : '관심 등록');
+      }, 'small', 'star')));
 }
 function openCoinSearch() {
   showModal('코인 선물 검색', '코인 이름이나 티커를 입력하세요.', body => {
@@ -503,37 +693,77 @@ function openCoinSearch() {
     queueMicrotask(() => input.focus());
   }, {className:'coin-search-modal'});
 }
+function updateInstrumentResultNode() {
+  const slot = document.querySelector('#instrument-result-slot');
+  if (!slot) { if (state.view === 'instrument') renderView(); return; }
+  const submitBtn = document.querySelector('#instrument-submit-btn');
+  if (submitBtn) {
+    submitBtn.disabled = state.instrumentLoading;
+    submitBtn.replaceChildren(icon('search'), state.instrumentLoading ? '조회 중...' : '시세 조회');
+  }
+  const result = state.instrumentResult;
+  if (state.instrumentLoading) slot.replaceChildren(E('div', {class:'instrument-search-feedback', 'aria-live':'polite'}, '해당 거래소 시세를 확인하는 중입니다.'));
+  else if (result) slot.replaceChildren(instrumentQuoteResult(result));
+  else slot.replaceChildren(E('div', {class:'instrument-search-feedback', 'aria-live':'polite'}, '종목을 선택하거나 검색어를 입력해 시세를 확인해 보세요.'));
+}
 async function submitInstrumentSearch() {
   if(state.instrumentLoading)return;
   const generation=state.sessionGeneration,market=state.instrumentMarket;
   const query=state.instrumentQuery.trim();
-  if(!query){state.instrumentResult={status:'invalid',message:'종목명 또는 코드를 입력해 주세요.'};renderView();return;}
-  if(state.demo){state.instrumentResult={status:'invalid',message:'시세 검색은 로그인 후 이용할 수 있습니다.'};renderView();return;}
+  if(!query){state.instrumentResult={status:'invalid',message:'종목명 또는 코드를 입력해 주세요.'};updateInstrumentResultNode();return;}
+  if(state.demo){state.instrumentResult={status:'invalid',message:'시세 검색은 로그인 후 이용할 수 있습니다.'};updateInstrumentResultNode();return;}
   state.instrumentLoading=true;
   state.instrumentResult=null;
-  renderView();
+  updateInstrumentResultNode();
   try{
     const result=await searchInstrument(market,query);
-    if(generation===state.sessionGeneration&&state.user&&market===state.instrumentMarket)
+    if(generation===state.sessionGeneration&&state.user&&market===state.instrumentMarket) {
       state.instrumentResult=result;
+      if (result?.status === 'ok' && result.quote) addRecentSearch(market, result.quote.symbol || query, result.quote.name || query);
+    }
   }catch(error){
     if(generation===state.sessionGeneration&&state.user)
       state.instrumentResult={status:'error',message:errorText(error)};
   }finally{
     if(generation===state.sessionGeneration && state.user) {
       state.instrumentLoading=false;
-      if(state.view==='instrument')renderView();
+      if(state.view==='instrument') updateInstrumentResultNode();
     }
   }
 }
 function renderInstrumentSearch() {
   const active=state.instrumentMarket;
+  const suggestList = E('ul', {class:'instrument-suggest', role:'listbox', hidden: true});
+  let suggestTimer = null;
+  const hideSuggest = () => { suggestList.hidden = true; suggestList.replaceChildren(); };
+  const loadSuggest = query => {
+    clearTimeout(suggestTimer);
+    if (state.demo || !query.trim()) { hideSuggest(); return; }
+    suggestTimer = setTimeout(async () => {
+      try {
+        const res = await api('/api/instrument?' + new URLSearchParams({ suggest: '1', market: active, q: query.trim() }).toString());
+        if (!suggestList.isConnected || state.instrumentMarket !== active) return;
+        const items = Array.isArray(res?.items) ? res.items : [];
+        if (!items.length) { hideSuggest(); return; }
+        suggestList.replaceChildren(...items.map(item => E('li', {role:'option'},
+          E('button', {type:'button', onMouseDown: event => {
+            event.preventDefault();
+            state.instrumentQuery = item.symbol;
+            input.value = item.symbol;
+            hideSuggest();
+            submitInstrumentSearch();
+          }}, E('span', {}, item.name), E('small', {}, item.symbol)))));
+        suggestList.hidden = false;
+      } catch { hideSuggest(); }
+    }, 180);
+  };
   const form=E('form',{class:'instrument-form',onSubmit:event=>{
     event.preventDefault();
+    hideSuggest();
     submitInstrumentSearch();
   }});
   const tabs=E('div',{class:'instrument-tabs',role:'group','aria-label':'조회 시장'},
-    [['KR','국내 주식 현물'],['US','미국 주식·ETF 선물'],['CRYPTO','코인 선물']].map(([id,label])=>
+    [['KR','국내 주식 현물'],['US','미국 주식·ETF'],['CRYPTO','코인 선물']].map(([id,label])=>
       E('button',{type:'button',class:`tab ${active===id?'active':''}`,
         'aria-pressed':String(active===id),
         onClick:()=>{
@@ -545,32 +775,42 @@ function renderInstrumentSearch() {
     active==='KR'?'종목명 또는 6자리 종목코드':active==='US'?'종목명 또는 티커':'코인명 또는 USDT 거래쌍');
   const input=E('input',{id:'instrument-symbol',type:'search',autocomplete:'off',
     maxlength:42,required:true,value:state.instrumentQuery,
-    placeholder:active==='KR'?'삼성전자 또는 005930':active==='US'?'엔비디아 또는 NVDA':'비트코인 또는 BTCUSDT',
+    placeholder:active==='KR'?'삼성전자, KODEX 200 또는 005930':active==='US'?'엔비디아, SPY 또는 NVDA':'비트코인 또는 BTCUSDT',
     'aria-describedby':'instrument-hint',
-    onInput:event=>{state.instrumentQuery=event.target.value;}});
-  const action=E('button',{type:'submit',class:'button primary',disabled:state.instrumentLoading},
+    onInput:event=>{ state.instrumentQuery=event.target.value; loadSuggest(event.target.value); },
+    onBlur:()=>{ setTimeout(hideSuggest, 150); }});
+  const action=E('button',{id:'instrument-submit-btn',type:'submit',class:'button primary',disabled:state.instrumentLoading},
     icon('search'),state.instrumentLoading?'조회 중...':'시세 조회');
-  form.append(tabs,E('div',{class:'instrument-search-row'},E('div',{},label,input),
+  form.append(tabs,E('div',{class:'instrument-search-row'},E('div',{class:'instrument-input-wrap'},label,input,suggestList),
     action),E('p',{id:'instrument-hint',class:'tiny muted'},active==='KR'
-    ?'코스피·코스닥 개별 주식·ETF의 현물 시세를 6자리 코드로 확인합니다.'
-    :active==='US'?'미국 주식·ETF 선물을 종목명이나 티커로 찾습니다.'
+    ?'코스피·코스닥 개별 주식·ETF의 현물 시세와 일봉 차트를 확인합니다.'
+    :active==='US'?'미국 주식·ETF를 종목명이나 티커로 조회합니다 (선물 우선, 미지원 시 KIS 현물).'
     :'코인 이름이나 티커로 USDT 선물을 찾습니다.'));
   const samples=E('div',{class:'instrument-samples'},E('span',{class:'tiny muted'},'빠른 조회'),
     searchSamples[active].map(([name,code])=>
       E('button',{type:'button',class:'instrument-sample',disabled:state.instrumentLoading,
         onClick:()=>{
           state.instrumentQuery=code;
+          input.value=code;
+          hideSuggest();
           submitInstrumentSearch();
         }},name,E('span',{class:'muted'},code))));
+  const recentForMarket = state.recentSearches.filter(x => x.market === active);
+  const recentBar = recentForMarket.length
+    ? E('div', {class:'instrument-samples instrument-recent'}, E('span', {class:'tiny muted'}, '최근 검색'),
+      recentForMarket.map(item => E('button', {type:'button', class:'instrument-sample', disabled: state.instrumentLoading,
+        onClick: () => { state.instrumentQuery = item.symbol; input.value = item.symbol; hideSuggest(); submitInstrumentSearch(); }},
+        item.name, item.name !== item.symbol ? E('span', {class:'muted'}, item.symbol) : null)))
+    : null;
   const result=state.instrumentResult;
-  let resultNode;
-  if(state.instrumentLoading)resultNode=E('div',{class:'instrument-search-feedback','aria-live':'polite'},'해당 거래소 시세를 확인하는 중입니다.');
-  else if(result) resultNode=instrumentQuoteResult(result);
-  else resultNode=E('div',{class:'instrument-search-feedback','aria-live':'polite'},
-    result?.message||'종목을 선택하거나 검색어를 입력해 시세를 확인해 보세요.');
+  const resultSlot = E('div', {id:'instrument-result-slot'});
+  if(state.instrumentLoading) resultSlot.append(E('div',{class:'instrument-search-feedback','aria-live':'polite'},'해당 거래소 시세를 확인하는 중입니다.'));
+  else if(result) resultSlot.append(instrumentQuoteResult(result));
+  else resultSlot.append(E('div',{class:'instrument-search-feedback','aria-live':'polite'},
+    '종목을 선택하거나 검색어를 입력해 시세를 확인해 보세요.'));
   return E('section',{class:'panel instrument-search-panel'},
-    panelHead('개별 종목 검색','국내 현물 및 해외 선물 시세',null,'search'),
-    form,samples,resultNode);
+    panelHead('개별 종목 검색','국내 현물 및 해외 주식·선물 시세',null,'search'),
+    form,samples,recentBar,resultSlot);
 }
 function dataState() {
   if (state.demo) return E('span', {class: 'data-state partial'}, E('i', {class: 'dot'}), 'EXAMPLE');
@@ -597,11 +837,44 @@ function refreshDataState() {
 async function refreshCurrent() {
   if (state.demo) { renderView(); return; }
   if (['users', 'activity'].includes(state.view)) { await loadAdmin(state.view); return; }
+  const loadLatestMarket = async () => {
+    if (state.user?.role === 'admin') {
+      const generation = state.sessionGeneration;
+      const data = await api('/api/admin/refresh', { method: 'POST', body: {} });
+      if (generation === state.sessionGeneration && state.user && !state.demo) {
+        state.market = {...defaultMarket(), ...data, briefing: data.briefing || state.market?.briefing || null};
+        refreshKoreaChart?.();
+      }
+    } else await loadMarket();
+  };
   if (state.view === 'calendar') await loadCalendar();
-  else if (state.view === 'overview') await Promise.all([loadMarket(), loadCalendar(), loadFutures(), autoRefreshKorea()]);
-  else if (state.view === 'markets') await Promise.all([loadMarket(), loadFutures(), autoRefreshKorea()]);
-  else await loadMarket();
+  else if (state.view === 'overview') await Promise.all([loadLatestMarket(), loadCalendar(), loadFutures(), autoRefreshKorea()]);
+  else if (state.view === 'markets') await Promise.all([loadLatestMarket(), loadFutures(), autoRefreshKorea()]);
+  else await loadLatestMarket();
   renderView();
+  refreshWatchlistUI();
+}
+async function copyBriefingText() {
+  const briefing = state.demo ? null : state.market?.briefing;
+  const title = briefing?.insight?.title || (state.demo ? '코스피·코스닥 동반 상승' : briefing?.headline) || '마켓데스크 오늘의 브리핑';
+  const summary = briefing?.insight?.summary || (state.demo ? state.market?.summary?.points?.[0] : '') || '';
+  const watch = briefing?.insight?.watch ? `관전 포인트: ${briefing.insight.watch}` : '';
+  const lines = [
+    `[마켓데스크 브리핑${briefing?.session ? ` · ${briefing.session}` : ''}]`,
+    title,
+    summary,
+    watch,
+  ].filter(Boolean).join('\n');
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(lines);
+      toast('브리핑 요약을 클립보드에 복사했습니다.');
+    } else {
+      toast('이 브라우저에서는 자동 복사를 지원하지 않습니다.', true);
+    }
+  } catch {
+    toast('클립보드 복사에 실패했습니다.', true);
+  }
 }
 function renderBrief(expanded = false) {
   const briefing = state.demo ? null : state.market?.briefing;
@@ -632,6 +905,8 @@ function renderBrief(expanded = false) {
               : E('span', {class: changeClass(item.change)}, ` ${formatChange(item)}`)))) : null,
         briefing?.missing?.length ? E('p', {class: 'tiny muted'}, `자료 미수신 · ${briefing.missing.join(' · ')}`) : null),
       E('div', {class: 'brief-footer'},
+        E('div', {class: 'brief-actions'},
+          E('button', {type: 'button', class: 'text-button', onClick: copyBriefingText}, icon('copy'), '브리핑 복사')),
         E('button', {type: 'button', class: 'text-button', onClick: () => navigate('outlooks')}, '한국 증시 영향·전망', icon('chevron')))));
 }
 function updateBriefing() {
@@ -667,10 +942,14 @@ function renderImpact() {
   }
   const stateTone = text => /우호|긍정|완화/.test(String(text || '')) ? 'green' : /주의|부담|비우호|위험|약세/.test(String(text || '')) ? 'amber' : 'blue';
   const cards = [['KOSPI', impact.kospi], ['KOSDAQ', impact.kosdaq]].map(([name, item]) => {
+    const pctWidth = Number.isFinite(item.strength) ? Math.max(8, Math.round(Math.abs(item.strength) * 100)) : 0;
+    const gaugeClass = item.state === '우호' ? 'gain' : item.state === '부담' ? 'loss' : 'neutral';
     return E('div', {class: 'source-card'},
       E('div', {class: 'source-body'},
         E('h3', {class: 'source-name'}, name, badge(item.state, stateTone(item.state))),
         E('p', {class: 'tiny muted'}, `근거 ${item.available}/${item.total}개`),
+        Number.isFinite(item.strength) ? E('div', {class: 'impact-gauge', 'aria-hidden': 'true'},
+          E('div', {class: `impact-gauge-fill ${gaugeClass}`, style: `width:${pctWidth}%`})) : null,
         E('ul', {class: 'reason-list'}, item.drivers.slice(0, 4).map(driver =>
           E('li', {}, `${driver.text} · ${driver.stance}`)))));
   });
@@ -712,6 +991,35 @@ function fxQuote(currency, quotesById) {
 function fxAmountLabel({code, amount}) {
   return `${amount.toLocaleString('ko-KR')} ${code}`;
 }
+function renderFxCalculator(quotes) {
+  const select = E('select', {'aria-label': '환산할 통화 선택', onChange: event => { state.fxCalcCode = event.target.value; updateCalc(); }},
+    fxCurrencies.map(c => E('option', {value: c.code, selected: c.code === state.fxCalcCode || null}, `${c.name} (${c.code})`)));
+  const amountInput = E('input', {type: 'number', min: '0', step: 'any', value: state.fxCalcAmount, 'aria-label': '환산 금액 입력',
+    onInput: event => { state.fxCalcAmount = event.target.value; updateCalc(); }});
+  const resultBox = E('div', {class: 'fx-calc-result', role: 'status', 'aria-live': 'polite'});
+  const dirLabel = E('span', {class: 'tiny muted'});
+  const swapBtn = iconButton('swap', '원화·외화 방향 전환', () => { state.fxCalcReverse = !state.fxCalcReverse; updateCalc(); }, {class: 'icon-button fx-calc-swap'});
+  function updateCalc() {
+    const currency = fxCurrencies.find(c => c.code === state.fxCalcCode) || fxCurrencies[0];
+    const q = quotes.get(currency.id);
+    const num = Number(state.fxCalcAmount);
+    dirLabel.textContent = state.fxCalcReverse ? `KRW → ${currency.code}` : `${currency.code} → KRW`;
+    if (!q || !hasValue(q)) { resultBox.textContent = '환율 자료 대기'; return; }
+    if (!Number.isFinite(num) || num < 0) { resultBox.textContent = '금액 입력'; return; }
+    const krwPerUnit = Number(q.value) / (currency.amount || 1);
+    if (state.fxCalcReverse) {
+      const foreign = krwPerUnit > 0 ? num / krwPerUnit : 0;
+      resultBox.textContent = `${foreign.toLocaleString('ko-KR', {maximumFractionDigits: 2})} ${currency.code}`;
+    } else {
+      const krw = num * krwPerUnit;
+      resultBox.textContent = `${Math.round(krw).toLocaleString('ko-KR')} 원`;
+    }
+  }
+  updateCalc();
+  return E('div', {class: 'fx-calc'},
+    E('div', {class: 'fx-calc-head'}, E('strong', {}, '간편 환율 계산기'), dirLabel),
+    E('div', {class: 'fx-calc-grid'}, select, amountInput, swapBtn, resultBox));
+}
 function renderFxView() {
   const regions = ['전체', ...new Set(fxCurrencies.map(currency => currency.region))];
   const quotes = new Map(normalizedQuotes().map(quote => [quote.id, quote]));
@@ -748,6 +1056,7 @@ function renderFxView() {
   showResults();
   return E('section', {class: 'panel fx-overview'},
     panelHead('국가·여행지별 원화 환율', '동일한 통화를 쓰는 여행지는 하나의 환율로 표시합니다.'),
+    renderFxCalculator(quotes),
     E('div', {class: 'toolbar fx-toolbar'}, filters, E('div', {class: 'search-field'}, icon('search'), search)), list,
     E('p', {class: 'panel-foot'}, '일별 기준환율입니다. 현찰 환전이나 카드 결제 금액에는 수수료와 적용 환율이 반영됩니다.'));
 }
@@ -795,6 +1104,16 @@ function renderQuotes() {
     groups.map(([number,id,title])=>E('button',{type:'button',class:'metric-jump-button',
       onClick:()=>document.getElementById(id)?.scrollIntoView({behavior:'smooth',block:'start'})},
       E('span',{class:'metric-jump-number','aria-hidden':'true'},number),E('span',{},title))));
+  const macroPulseIds = ['sox', 'vix', 'dxy', 'broadusd', 'sp500', 'nasdaq'];
+  const rawById = new Map((state.market?.quotes || []).map(q => [q.id, q]));
+  const pulseItems = macroPulseIds.map(id => rawById.get(id)).filter(q => q && hasValue(q));
+  const pulseStrip = pulseItems.length ? E('div', {class: 'macro-pulse-strip', 'aria-label': '글로벌 매크로 참고 지표'},
+    E('span', {class: 'tiny muted'}, '글로벌 현물·변동성'),
+    pulseItems.map(q => E('button', {type: 'button', class: 'macro-pulse-chip',
+      onClick: () => hasIndexChart(q) ? openIndexChart(q) : navigate('outlooks')},
+      E('span', {}, q.name),
+      E('strong', {}, formatValue(q)),
+      Number.isFinite(q.change) ? E('span', {class: changeClass(q.change)}, formatChange(q)) : null))) : null;
   return E('section', {class:'panel quote-overview-panel'},
     panelHead('시장 지표', null,
       E('button',{type:'button',class:'text-button',onClick:()=>navigate('markets')},'전체 시장',icon('chevron'))),
@@ -802,12 +1121,13 @@ function renderQuotes() {
     E('div',{class:'metric-sections'},
       groups.map(([number,id,title,subtitle,theme,quotes])=>
         metricSection(number,id,title,subtitle,theme,quotes))),
+    pulseStrip,
     E('div',{class:'panel-foot'},
       E('span',{class:'gain'},'● 상승·순매수'),'　',
       E('span',{class:'loss'},'● 하락·순매도'),
       '　수급은 순매수 금액을 표시합니다.'));
 }
-const CHART_INDEX_IDS = new Set(['kospi','kosdaq','dxy','broadusd']);
+const CHART_INDEX_IDS = new Set(['kospi','kosdaq','us2y','us10y','kr3y','kr10y','sox','vix','sp500','nasdaq','dxy','broadusd']);
 function hasIndexChart(quote) {
   const product = futuresById.get(quote?.id);
   return !state.demo && (product ? Object.keys(product.markets).length > 0
@@ -882,7 +1202,12 @@ function quoteCard(quote) {
     } : null,
     title: `${quote.name} · ${state.demo ? '체험용 예시 데이터' : available ? observed : '시세 확인 중'}`},
     E('div', {class: 'quote-top'}, E('h3', {class: 'quote-name'}, quote.name),
-      chartable ? E('span', {class:'quote-drilldown','aria-hidden':'true'}, icon('chevron')) : null),
+      E('span', {class: 'quote-top-actions'},
+        E('button', {type: 'button', class: `watch-pin${isWatched(quote.id) ? ' pinned' : ''}`, 'data-watch-id': quote.id,
+          'aria-pressed': String(isWatched(quote.id)), 'aria-label': `${quote.name} 관심종목 토글`,
+          title: isWatched(quote.id) ? '관심종목 해제' : '관심종목 등록',
+          onClick: event => { event.stopPropagation(); toggleWatch({ id: quote.id, name: quote.name, unit: quote.unit }); }}, icon('star')),
+        chartable ? E('span', {class:'quote-drilldown','aria-hidden':'true'}, icon('chevron')) : null)),
     currency ? E('span', {class: 'fx-unit-label'}, `${fxAmountLabel(currency)} 기준`) : null,
     E('div', {class: 'quote-value-row' + (value.length >= 10 ? ' quote-value-row-long' : '')},
       E('span', {class: 'quote-value'}, value), E('span', {class: 'quote-unit'}, quote.unit || '')),
@@ -895,23 +1220,81 @@ function quoteCard(quote) {
 
 let refreshFuturesChart = null;
 let refreshKoreaChart = null;
+function computeMa(series, period) {
+  const out = [];
+  let sum = 0;
+  for (let i = 0; i < series.length; i++) {
+    sum += series[i].value;
+    if (i >= period) sum -= series[i - period].value;
+    if (i >= period - 1) out.push({ i, value: sum / period });
+  }
+  return out;
+}
+const kstChartParts = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+function kstPartsOf(dateStr) {
+  const raw = String(dateStr || '');
+  if (!/(?:Z|[+-]\d{2}:?\d{2})$/.test(raw)) return null;
+  const ts = Date.parse(raw);
+  if (!Number.isFinite(ts)) return null;
+  const parts = Object.fromEntries(kstChartParts.formatToParts(ts).map(p => [p.type, p.value]));
+  return {
+    ymd: `${parts.year}-${parts.month}-${parts.day}`,
+    md: `${parts.month}/${parts.day}`,
+    hm: `${parts.hour === '24' ? '00' : parts.hour}:${parts.minute}`,
+  };
+}
+function formatChartTimestamp(dateStr, intraday) {
+  const raw = String(dateStr || '');
+  const kst = kstPartsOf(raw);
+  if (kst) return intraday ? `${kst.ymd} ${kst.hm} KST` : kst.ymd;
+  if (intraday) {
+    const m = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/);
+    if (m) return `${m[1]} ${m[2]}`;
+  }
+  return raw;
+}
+function formatAxisTick(dateStr, intraday, timeframe, multiDay = false) {
+  const raw = String(dateStr || '');
+  if (intraday) {
+    const kst = kstPartsOf(raw);
+    if (kst) return multiDay ? `${kst.md} ${kst.hm}` : kst.hm;
+    const match = raw.match(/[T ](\d{2}:\d{2})/);
+    return match ? match[1] : raw.slice(-5);
+  }
+  if (timeframe === 'M' && raw.length >= 7) return raw.slice(2, 7).replace('-', '.');
+  return raw.length >= 10 ? raw.slice(5, 10).replace('-', '/') : raw.slice(5);
+}
 function openIndexChart(quote) {
   const future = futuresById.get(quote.id);
   const currency = fxById.get(quote.id);
+  const searchedStock = !future && !currency && Boolean(quote.chartable && quote.market && quote.symbol);
   const observationLabel = currency ? '기준환율' : future ? '마크 가격' : '종가';
   const domestic = ['kospi', 'kosdaq'].includes(quote.id);
   const hasOfficialCandles = q => domestic && q.provider === 'kis' && !!q.chartPeriods;
-  showModal(`${quote.name} · ${future ? '캔들 차트' : currency ? '일별 원화 환율 차트' : '지수 차트'}`,
-    future ? '마크 가격 캔들' : currency ? `${fxAmountLabel(currency)}당 원화 · 일별 기준환율` : hasOfficialCandles(quote) ? '시가·고가·저가·종가' :
+  showModal(`${quote.name} · ${future || searchedStock ? '캔들 차트' : currency ? '일별 원화 환율 차트' : '지수 차트'}`,
+    future ? '마크 가격 캔들' : searchedStock ? `${quote.symbol} · KIS 일봉 OHLC` : currency ? `${fxAmountLabel(currency)}당 원화 · 일별 기준환율` : hasOfficialCandles(quote) ? '시가·고가·저가·종가' :
       '관측된 종가로 표시하는 추이 차트 · 실제 봉 시고저종 데이터 없음',
     body => {
       let chartQuote = quote;
       let retainedMinutes = false;
+      let stockBars = null;
+      let stockStatus = searchedStock ? 'loading' : null;
       const latestMinute = q => Date.parse(q.minuteCandles?.at(-1)?.date || '') || 0;
-      const frequencies = future ? futuresPeriods : [...(domestic ? minuteFrequencies : []), ['D','일봉'],['W','주봉'],['M','월봉']];
+      const frequencies = future ? futuresPeriods : searchedStock ? [['D','일봉']] : [...(domestic ? minuteFrequencies : []), ['D','일봉'],['W','주봉'],['M','월봉']];
       const ranges = currency ? [['1m','1개월'],['3m','3개월'],['all','전체']] : [['1m','1개월'],['3m','3개월'],['1y','1년'],['all','전체']];
       const frequencyMenu = E('div',{class:'market-chart-ranges',role:'group','aria-label':'차트 봉 주기'});
       const periodMenu = E('div',{class:'market-chart-ranges market-chart-extent',role:'group','aria-label':'차트 조회 범위'});
+      const toolsBar = E('div',{class:'market-chart-tools'});
+      const maToggle = E('button',{type:'button',class:`market-chart-chip ${state.chartShowMa ? 'active' : ''}`,'aria-pressed':String(state.chartShowMa),
+        onClick:()=>{ state.chartShowMa = !state.chartShowMa; maToggle.classList.toggle('active', state.chartShowMa); maToggle.setAttribute('aria-pressed', String(state.chartShowMa)); redraw(); }},
+        '이동평균 (MA5/20)');
+      const maLegend = E('span',{class:'market-chart-legend'},
+        E('span',{},E('i',{style:'background:#f59e0b'}),'MA5'),
+        E('span',{},E('i',{style:'background:#8b5cf6'}),'MA20'));
+      toolsBar.append(E('div',{class:'market-chart-toggles'},maToggle), maLegend);
       const headline = E('div', {class:'market-chart-summary'});
       const plot = E('div', {class:'market-chart-container'});
       const foot = E('div', {class:'market-chart-footnote'});
@@ -919,6 +1302,19 @@ function openIndexChart(quote) {
       let activePeriod = 'all';
       const futuresFrames = new Map();
       const futureLoads = new Set();
+      async function loadStockChart() {
+        try {
+          const query = new URLSearchParams({ chart: '1', market: quote.market, symbol: quote.symbol });
+          if (quote.exchange) query.set('exchange', quote.exchange);
+          const result = await api(`/api/instrument?${query}`);
+          stockBars = Array.isArray(result?.bars) ? result.bars : [];
+          stockStatus = stockBars.length ? 'ready' : 'unavailable';
+        } catch {
+          stockBars = [];
+          stockStatus = 'unavailable';
+        }
+        if (body.isConnected) redraw();
+      }
       async function loadFuturesFrame() {
         const period = activeTimeframe;
         if (futureLoads.has(period) || !body.isConnected) return;
@@ -959,8 +1355,8 @@ function openIndexChart(quote) {
       },label));
       frequencyMenu.append(...frequenciesButtons);
       periodMenu.append(...periodButtons);
-      if (!currency) body.append(frequencyMenu);
-      body.append(periodMenu,headline,plot,foot);
+      if (!currency && !searchedStock) body.append(frequencyMenu);
+      body.append(periodMenu,toolsBar,headline,plot,foot);
       function redraw() {
         frequenciesButtons.forEach((button,i)=>{
           const selected=frequencies[i][0]===activeTimeframe;
@@ -977,12 +1373,13 @@ function openIndexChart(quote) {
         periodMenu.hidden = intraday;
         const futureFrame = futuresFrames.get(activeTimeframe);
         const officialCandles = hasOfficialCandles(chartQuote);
-        const all = future ? (futureFrame?.bars || []) : intraday ? aggregateIndexMinutes(chartQuote.minuteCandles, minutes) :
+        const all = future ? (futureFrame?.bars || []) : searchedStock ? (stockBars || []) : intraday ? aggregateIndexMinutes(chartQuote.minuteCandles, minutes) :
           officialCandles ? candleSeries(chartQuote.chartPeriods?.[activeTimeframe]) :
           chartFrequency(chartSeries(chartQuote.history),activeTimeframe);
         const series=intraday ? all : chartPeriod(all,activePeriod);
-        const candleMode=Boolean(future) || intraday || officialCandles;
+        const candleMode=Boolean(future) || searchedStock || intraday || officialCandles;
         const label=frequencies.find(x=>x[0]===activeTimeframe)?.[1]||'일봉';
+        maLegend.hidden = !state.chartShowMa || series.length < 5;
         plot.replaceChildren();
         const change=chartPeriodChange(series);
         const last=series.at(-1);
@@ -992,26 +1389,30 @@ function openIndexChart(quote) {
           E('div',{},
             E('strong',{class:'market-chart-current'},last ?
               `${last.value.toLocaleString('ko-KR',{maximumFractionDigits:2})} ${quote.unit||'pt'}`:'—'),
-            E('p',{class:'market-chart-date'},last ? `${last.date} · ${currency ? observationLabel : `${label} ${observationLabel}`}`:'해당 주기의 관측값 없음')),
+            E('p',{class:'market-chart-date'},last ? `${formatChartTimestamp(last.date, intraday)} · ${currency ? observationLabel : `${label} ${observationLabel}`}`:'해당 주기의 관측값 없음')),
           E('span',{class:`market-chart-change ${changeClass(change)}`},changeText));
         if (!series.length || (!candleMode && series.length<2)) {
-          plot.append(E('div',{class:'market-chart-empty'}, future ? (futureFrame ? '거래소에서 해당 주기의 마크 가격 봉을 기다리는 중입니다.' : '선물 봉을 불러오는 중입니다.') : candleMode ?
+          plot.append(E('div',{class:'market-chart-empty'}, future ? (futureFrame ? '거래소에서 해당 주기의 마크 가격 봉을 기다리는 중입니다.' : '선물 봉을 불러오는 중입니다.') : searchedStock ? (stockStatus === 'loading' ? '일봉 차트를 불러오는 중입니다.' : '해당 종목의 일봉 차트 데이터를 확인하지 못했습니다.') : candleMode ?
             `${label} 자료 수신 대기` :
             `해당 기간의 ${observationLabel} 관측값이 2개 미만입니다.`));
         } else {
-          const dims={w:760,h:310,left:76,right:24,top:20,bottom:45};
+          const compact = (window.innerWidth || 1024) <= 600;
+          const dims = compact ? {w:500,h:270,left:64,right:18,top:22,bottom:36} : {w:760,h:310,left:76,right:24,top:22,bottom:42};
           const width=dims.w-dims.left-dims.right,height=dims.h-dims.top-dims.bottom;
           const lows=series.map(p=>candleMode?p.low:p.value);
           const highs=series.map(p=>candleMode?p.high:p.value);
           const min=Math.min(...lows),max=Math.max(...highs);
-          const padding=Math.max((max-min)*0.09,Math.abs(max)*0.002,0.01);
+          const padding=Math.max((max-min)*0.1,Math.abs(max)*0.002,0.01);
           const low=min-padding,high=max+padding;
           const xx=i=>dims.left+(series.length===1?width/2:i/(series.length-1)*width);
           const yy=value=>dims.top+(high-value)/(high-low)*height;
           const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
           svg.setAttribute('viewBox',`0 0 ${dims.w} ${dims.h}`);
           svg.setAttribute('role','img');
-          svg.setAttribute('aria-label',`${quote.name} ${label}: ${series[0].date}부터 ${series.at(-1).date}까지 ${future?'마크 가격 OHLC 봉':candleMode?'실제 OHLC 봉':`확인된 ${observationLabel} 추이`}`);
+          const firstKst = intraday ? kstPartsOf(series[0].date) : null;
+          const lastKst = intraday ? kstPartsOf(series.at(-1).date) : null;
+          const multiDay = Boolean(intraday && firstKst && lastKst && firstKst.ymd !== lastKst.ymd);
+          svg.setAttribute('aria-label',`${quote.name} ${label}: ${formatChartTimestamp(series[0].date, intraday)}부터 ${formatChartTimestamp(series.at(-1).date, intraday)}까지 ${future?'마크 가격 OHLC 봉':candleMode?'실제 OHLC 봉':`확인된 ${observationLabel} 추이`}`);
           svg.setAttribute('class',`market-chart-svg ${changeClass(change)}`);
           const draw=(tag,attributes={},content=null)=>{
             const node=document.createElementNS(svg.namespaceURI,tag);
@@ -1023,7 +1424,7 @@ function openIndexChart(quote) {
           for(let tick=0;tick<=4;tick++) {
             const value=low+(high-low)*tick/4,y=yy(value);
             draw('line',{x1:dims.left,x2:dims.w-dims.right,y1:y,y2:y,class:'market-chart-gridline'});
-            draw('text',{x:dims.left-10,y:y+4,'text-anchor':'end',class:'market-chart-axis'},
+            draw('text',{x:dims.left-8,y:y+4,'text-anchor':'end',class:'market-chart-axis'},
               value.toLocaleString('ko-KR',{maximumFractionDigits:2}));
           }
           if (candleMode) {
@@ -1042,14 +1443,32 @@ function openIndexChart(quote) {
             draw('path',{d:path,class:'market-chart-path',fill:'none',
               'stroke-linecap':'round','stroke-linejoin':'round'});
           }
-          const labelIndices=[0,Math.floor((series.length-1)/2),series.length-1];
-          [...new Set(labelIndices)].forEach(i=>{
-            draw('text',{x:xx(i),y:dims.h-13,
-              'text-anchor':i===0?'start':i===series.length-1?'end':'middle',
-              class:'market-chart-axis'},series[i].date.slice(5));
+          if (state.chartShowMa) {
+            for (const [period, cls] of [[5, 'market-chart-ma5'], [20, 'market-chart-ma20']]) {
+              const ma = computeMa(series, period);
+              if (ma.length >= 2) {
+                const d = ma.map((p, idx) => `${idx ? 'L' : 'M'}${xx(p.i).toFixed(1)},${yy(p.value).toFixed(1)}`).join(' ');
+                draw('path', {d, class: cls});
+              }
+            }
+          }
+          const labelIndices=series.length >= 5
+            ? [0, Math.floor((series.length-1)*0.33), Math.floor((series.length-1)*0.66), series.length-1]
+            : [0, Math.floor((series.length-1)/2), series.length-1];
+          [...new Set(labelIndices)].forEach((i, idx, arr)=>{
+            draw('text',{x:xx(i),y:dims.h-10,
+              'text-anchor':idx===0?'start':idx===arr.length-1?'end':'middle',
+              class:'market-chart-axis'},formatAxisTick(series[i].date, intraday, activeTimeframe, multiDay));
           });
           const vertical=draw('line',{class:'market-chart-crosshair'});
+          const horizontal=draw('line',{class:'market-chart-crosshair-h'});
           const dot=draw('circle',{r:4,class:'market-chart-marker'});
+          const tipGroup=draw('g',{class:'market-chart-tooltip'});
+          const tipRect=document.createElementNS(svg.namespaceURI,'rect');
+          tipRect.setAttribute('rx','6'); tipRect.setAttribute('height','22'); tipRect.setAttribute('class','market-chart-tooltip-bg');
+          const tipText=document.createElementNS(svg.namespaceURI,'text');
+          tipText.setAttribute('class','market-chart-tooltip-text');
+          tipGroup.append(tipRect, tipText);
           const reading=E('div',{class:'market-chart-reading','aria-live':'polite'});
           const selector=E('input',{type:'range',class:'market-chart-scrubber',
             min:0,max:series.length-1,value:series.length-1,step:1,
@@ -1060,10 +1479,19 @@ function openIndexChart(quote) {
             const i=Math.max(0,Math.min(series.length-1,index));
             const bar=series[i],x=xx(i),y=yy(bar.value);
             for(const [key,value] of Object.entries({x1:x,x2:x,y1:dims.top,y2:dims.h-dims.bottom}))vertical.setAttribute(key,String(value));
+            for(const [key,value] of Object.entries({x1:dims.left,x2:dims.w-dims.right,y1:y,y2:y}))horizontal.setAttribute(key,String(value));
             dot.setAttribute('cx',String(x));dot.setAttribute('cy',String(y));
+            const tipLabel = `${formatAxisTick(bar.date, intraday, activeTimeframe, multiDay)} · ${formatPrice(bar.value)}`;
+            tipText.textContent = tipLabel;
+            const tipW = Math.max(88, tipLabel.length * 6.8 + 16);
+            const tipX = Math.max(dims.left, Math.min(dims.w - dims.right - tipW, x - tipW / 2));
+            const tipY = Math.max(2, y - 30 < dims.top ? y + 10 : y - 30);
+            tipRect.setAttribute('x', String(tipX)); tipRect.setAttribute('y', String(tipY)); tipRect.setAttribute('width', String(tipW));
+            tipText.setAttribute('x', String(tipX + 8)); tipText.setAttribute('y', String(tipY + 15));
+            const barStamp = formatChartTimestamp(bar.date, intraday);
             reading.textContent=candleMode ?
-              `${bar.date} · 시 ${formatPrice(bar.open)} / 고 ${formatPrice(bar.high)} / 저 ${formatPrice(bar.low)} / 종 ${formatPrice(bar.close)} ${quote.unit||'pt'}` :
-              `${bar.date} · ${observationLabel} ${formatPrice(bar.value)} ${quote.unit||'pt'}`;
+              `${barStamp} · 시 ${formatPrice(bar.open)} / 고 ${formatPrice(bar.high)} / 저 ${formatPrice(bar.low)} / 종 ${formatPrice(bar.close)} ${quote.unit||'pt'}` :
+              `${barStamp} · ${observationLabel} ${formatPrice(bar.value)} ${quote.unit||'pt'}`;
             selector.value=String(i);
             selector.setAttribute('aria-valuetext',reading.textContent);
           }
@@ -1079,7 +1507,7 @@ function openIndexChart(quote) {
           highlight(series.length-1);
         }
         foot.replaceChildren(
-          future ? null : E('p',{},currency ? `${fxAmountLabel(currency)}당 원화` : candleMode ?
+          future ? null : E('p',{},currency ? `${fxAmountLabel(currency)}당 원화` : searchedStock ? `${quote.symbol} · KIS 일봉 ${all.length}개` : candleMode ?
             `${label} ${all.length}개${intraday ? ' · 첫 봉과 마지막 봉은 일부 구간일 수 있습니다.' : ''}` :
             '주간·월간은 각 기간의 마지막 관측 종가입니다.'),
           (future ? futureFrame?.status === 'stale' : chartQuote.status === 'stale' || chartQuote.deploymentBackup || (intraday && retainedMinutes))
@@ -1087,6 +1515,7 @@ function openIndexChart(quote) {
       }
       redraw();
       if (future) loadFuturesFrame();
+      if (searchedStock) loadStockChart();
     },{className:'market-history-modal'});
 }
 
@@ -1106,19 +1535,31 @@ function groupName(group) {
     korea: '한국시장', crypto: '코인', futures: '미국 선물'})[group] || group || '기타';
 }
 function renderSectors() {
-  return renderFuturesPanel('us-sector-panel','미국 업종 ETF 선물',sectorFutures);
+  return renderFuturesPanel('us-sector-panel','미국 업종 ETF 선물',sectorFutures, state.market?.sectors || []);
 }
 function renderLeaders() {
-  return renderFuturesPanel('us-stock-panel','미국 대표주 선물',stockFutures);
+  return renderFuturesPanel('us-stock-panel','미국 대표주 선물',stockFutures, state.market?.leaders || []);
 }
-function renderFuturesPanel(id, title, products) {
-  const rows = futuresRows(products).filter(hasValue);
+function renderFuturesPanel(id, title, products, spotFallbacks = []) {
+  const liveRows = futuresRows(products).filter(hasValue);
+  const liveIds = new Set(liveRows.map(q => q.id));
+  const fallbackBySymbol = new Map(spotFallbacks.filter(q => q && hasValue(q) && (q.symbol || q.id))
+    .map(q => [String(q.symbol || q.id).toUpperCase(), q]));
+  const extraRows = [];
+  for (const product of products) {
+    if (liveIds.has(product.id) || !product.symbol) continue;
+    const spot = fallbackBySymbol.get(product.symbol.toUpperCase());
+    if (spot) extraRows.push({...spot, id: product.id, name: product.liveName, symbol: product.symbol, isSpotFallback: true});
+  }
+  const rows = [...liveRows, ...extraRows];
   return E('section',{class:'panel futures-list-panel',id},
-    panelHead(title, rows.length ? '실시간 호가 · USDT' : ''),
+    panelHead(title, rows.length ? (extraRows.length ? '실시간 호가 · 현물 보완' : '실시간 호가 · USDT') : ''),
     rows.length ? E('ul',{class:'futures-list'}, rows.map(quote => {
       const product = futuresById.get(quote.id);
+      const clickable = !quote.isSpotFallback && hasIndexChart(quote);
       return E('li',{}, E('button',{class:'futures-list-row',type:'button','data-quote-id':quote.id,
-        'aria-label':`${quote.name} 차트 열기`, onClick:()=>openIndexChart(quote)},
+        'aria-label': clickable ? `${quote.name} 차트 열기` : `${quote.name} 시세`,
+        onClick:()=>{ if (clickable) openIndexChart(quote); else if (product?.symbol) { state.instrumentMarket='US'; state.instrumentQuery=product.symbol; navigate('instrument'); submitInstrumentSearch(); } }},
       E('span',{class:'futures-list-name'},quote.name.replace(/ ETF$/,''),
         E('small',{},product.symbol)),
       E('span',{class:'futures-list-values'},E('strong',{class:'futures-list-price'},formatValue(quote)),
@@ -1130,7 +1571,19 @@ const horizons = [{id: 'day', label: '오늘', aliases: ['day', 'today', 'daily'
 function renderOutlook() {
   const active = horizons.find(x => x.id === state.horizon) || horizons[0];
   const outlook = (state.market?.outlooks || []).find(item => active.aliases.includes(item.horizon));
-  const section = E('section', {class: 'panel', id: 'outlook-panel'}, panelHead('한국시장 전망', '', state.demo ? badge('예시', 'amber') : null), E('div', {class: 'outlook-tabs', role: 'tablist', 'aria-label': '전망 기간'}, horizons.map(item => E('button', {type: 'button', class: `tab ${item.id === state.horizon ? 'active' : ''}`, role: 'tab', 'aria-selected': item.id === state.horizon, id: `tab-${item.id}`, 'aria-controls': 'outlook-content', onClick: () => { state.horizon = item.id; section.replaceWith(renderOutlook()); document.querySelector(`#tab-${item.id}`)?.focus(); }}, item.label))));
+  const selectHorizon = id => { state.horizon = id; section.replaceWith(renderOutlook()); document.querySelector(`#tab-${id}`)?.focus(); };
+  const section = E('section', {class: 'panel', id: 'outlook-panel'}, panelHead('한국시장 전망', '', state.demo ? badge('예시', 'amber') : null), E('div', {class: 'outlook-tabs', role: 'tablist', 'aria-label': '전망 기간'}, horizons.map((item, idx) => E('button', {
+    type: 'button', class: `tab ${item.id === state.horizon ? 'active' : ''}`, role: 'tab',
+    'aria-selected': item.id === state.horizon, tabindex: item.id === state.horizon ? 0 : -1,
+    id: `tab-${item.id}`, 'aria-controls': 'outlook-content',
+    onClick: () => selectHorizon(item.id),
+    onKeydown: event => {
+      if (event.key === 'ArrowRight') { event.preventDefault(); selectHorizon(horizons[(idx + 1) % horizons.length].id); }
+      else if (event.key === 'ArrowLeft') { event.preventDefault(); selectHorizon(horizons[(idx - 1 + horizons.length) % horizons.length].id); }
+      else if (event.key === 'Home') { event.preventDefault(); selectHorizon(horizons[0].id); }
+      else if (event.key === 'End') { event.preventDefault(); selectHorizon(horizons[horizons.length - 1].id); }
+    },
+  }, item.label))));
   if (!outlook) {
     section.append(E('div', {id: 'outlook-content', role: 'tabpanel', 'aria-labelledby': `tab-${active.id}`}, empty(`${active.label} 전망 자료 대기`, '', 'chart')));
     return section;
@@ -1167,14 +1620,35 @@ function renderCalendarProviders(providers) {
       }).join(' · ')));
   }));
 }
+function eventCountdown(rawTime) {
+  if (!rawTime) return null;
+  const ts = /^\d{4}-\d{2}-\d{2}$/.test(String(rawTime)) ? Date.parse(`${rawTime}T00:00:00Z`) : Date.parse(rawTime);
+  if (!Number.isFinite(ts)) return null;
+  const diffHours = (ts - Date.now()) / 3600000;
+  if (diffHours < 0) return null;
+  if (diffHours < 24) return diffHours < 2 ? '곧 발표' : `${Math.ceil(diffHours)}시간 후`;
+  const days = Math.floor(diffHours / 24);
+  return days <= 14 ? `D-${days}` : null;
+}
 function renderEvents(compact = false) {
   const calendar = state.calendar;
-  const events = (state.demo ? state.market?.events : calendar?.events) || [];
+  const rawEvents = (state.demo ? state.market?.events : calendar?.events) || [];
+  const events = compact || !state.calendarImportance ? rawEvents
+    : rawEvents.filter(item => (Number(item.importance) || (item.impact === 'high' ? 3 : 1)) >= state.calendarImportance);
   const section = E('section', {class: 'panel'}, panelHead(compact ? '다음으로 볼 이벤트' : '주요 경제 일정', state.demo ? '화면 체험용 예시' : compact ? '한국시간 · 가까운 발표 일정' : '앞으로 35일간 예정된 주요 미국 지표와 FOMC', compact ? E('button', {type: 'button', class: 'text-button', onClick: () => navigate('calendar')}, '전체 일정', icon('chevron')) : badge('한국 시간 KST')));
+  if (!compact && rawEvents.length) {
+    const filterBar = E('div', {class: 'toolbar'},
+      E('div', {class: 'filter-list', role: 'group', 'aria-label': '중요도 필터'},
+        [[0, '전체'], [3, '핵심 ★★★'], [2, '보통 이상 ★★']].map(([lvl, label]) =>
+          E('button', {type: 'button', class: `filter-chip ${state.calendarImportance === lvl ? 'active' : ''}`,
+            'aria-pressed': String(state.calendarImportance === lvl),
+            onClick: () => { state.calendarImportance = lvl; renderView(); }}, label))));
+    section.append(filterBar);
+  }
   const providerStatus = state.demo || compact ? null : renderCalendarProviders(calendar?.providers);
   if (providerStatus) section.append(providerStatus);
   if (!events.length) {
-    const message = !calendar ? '공식 일정을 불러오는 중입니다.' : calendar.status === 'ready' ? '확인된 예정 일정이 없습니다.' : '예정 일정을 확인하지 못했습니다.';
+    const message = !calendar ? '공식 일정을 불러오는 중입니다.' : rawEvents.length ? '선택한 중요도에 해당하는 일정이 없습니다.' : calendar.status === 'ready' ? '확인된 예정 일정이 없습니다.' : '예정 일정을 확인하지 못했습니다.';
     section.append(empty(message, '', 'calendar'));
   }
   else section.append(E('div', {class: 'event-list'}, (compact ? events.slice(0, 3) : events).map(item => {
@@ -1184,7 +1658,8 @@ function renderEvents(compact = false) {
     const importance = Number(item.importance) || (item.impact === 'high' ? 3 : 1);
     const dayLabel = state.demo ? '가상 일정' : dateOnly ? `${item.date.slice(5).replace('-','/')} ET`
       : rawTime ? dateText(rawTime, {hour: undefined, minute: undefined}) : 'KST';
-    return E('div', {class: 'event-row'}, E('div', {class: 'event-time'}, E('span', {}, actualTime), E('small', {}, dayLabel)), E('div', {class: 'event-country'}, item.country || item.region || 'GL'), E('div', {class: 'event-info'}, E('div', {class: 'event-name'}, item.name || item.title), E('p', {class: 'event-description'}, item.description || item.note || ''), !state.demo && item.sourceUrl ? link(item.source, item.sourceUrl) : null, ['cache', 'build'].includes(item.route) ? E('small', {class: 'event-saved'}, calendarRouteLabels[item.route]) : null), E('div', {class: 'event-importance', 'aria-label': `중요도 ${Math.min(3, importance)}/3`}, [1, 2, 3].map(x => E('i', {class: x <= importance ? '' : 'dim'}))));
+    const cd = state.demo ? null : eventCountdown(rawTime);
+    return E('div', {class: 'event-row'}, E('div', {class: 'event-time'}, E('span', {}, actualTime), E('small', {}, dayLabel)), E('div', {class: 'event-country'}, item.country || item.region || 'GL'), E('div', {class: 'event-info'}, E('div', {class: 'event-name'}, item.name || item.title, cd ? E('span', {class: 'event-countdown'}, cd) : null), E('p', {class: 'event-description'}, item.description || item.note || ''), !state.demo && item.sourceUrl ? link(item.source, item.sourceUrl) : null, ['cache', 'build'].includes(item.route) ? E('small', {class: 'event-saved'}, calendarRouteLabels[item.route]) : null), E('div', {class: 'event-importance', 'aria-label': `중요도 ${Math.min(3, importance)}/3`}, [1, 2, 3].map(x => E('i', {class: x <= importance ? '' : 'dim'}))));
   })));
   if (!state.demo && calendar?.status === 'partial') section.append(E('div', {class: 'panel-foot'}, '일부 일정 확인 중'));
   return section;
@@ -1528,26 +2003,78 @@ function userStatusModal(user) {
   });
 }
 
-function renderChat() {
+function chatMessageNode(message) {
+  const isOwn = message.userId === state.user.id || message.id?.startsWith('demo-own-');
+  const canDelete = !state.demo && state.user?.role === 'admin' && message.id && /^[a-f0-9-]{36}$/.test(message.id);
+  return E('article', {class: `chat-message ${isOwn ? 'own' : ''}`, 'data-msg-id': message.id || ''},
+    E('div', {class: 'avatar'}, String(message.name || '회원').slice(0, 1)),
+    E('div', {class: 'chat-message-body'},
+      E('div', {class: 'chat-message-header'},
+        E('span', {}, message.name || '회원'),
+        E('time', {datetime: message.createdAt || ''}, message.createdAt ? shortTime(message.createdAt) : '예시'),
+        canDelete ? E('button', {type: 'button', class: 'chat-delete-btn', title: '메시지 삭제', 'aria-label': '메시지 삭제',
+          onClick: async () => {
+            try {
+              await api(`/api/admin/messages/${encodeURIComponent(message.id)}`, { method: 'DELETE' });
+              state.messages = state.messages.filter(m => m.id !== message.id);
+              renderChat();
+            } catch (error) { toast(errorText(error), true); }
+          }}, '삭제') : null),
+      E('p', {class: 'chat-text'}, message.text || '')));
+}
+function renderChat(forceScroll = false) {
   const panel = document.querySelector('#chat-panel');
   if (!panel || !state.user) return;
-  const activeInput = document.activeElement?.id === 'chat-input';
-  const activeSelection = activeInput ? document.activeElement.selectionStart : null;
   const canChat = (state.demo || state.connected) && state.onlineCount >= state.threshold && !state.user.mustChangePassword;
   const status = state.demo ? `가상 접속 ${state.onlineCount}명` : state.connected ? `${state.onlineCount}명 접속 중` : '연결 대기';
+  const count = document.querySelector('#chat-toggle-count');
+  if (count) count.textContent = state.onlineCount;
+
+  // Incremental update when chat panel is already mounted to preserve Korean IME composition & scroll position.
+  const existingInput = panel.querySelector('#chat-input');
+  const existingMessages = panel.querySelector('#chat-messages');
+  if (existingInput && existingMessages) {
+    const statusEl = panel.querySelector('.chat-status');
+    if (statusEl) statusEl.replaceChildren(E('i', {class: 'dot'}), status);
+    const avatarsEl = panel.querySelector('.online-avatars');
+    if (avatarsEl) {
+      avatarsEl.replaceChildren(
+        ...state.online.slice(0, 4).map(user => E('span', {class: 'online-avatar', title: `${user.name}${user.active ? ' · 최근 활동' : ' · 대기'}`}, String(user.name || '?').slice(0, 1))),
+        E('span', {class: 'online-names'}, state.onlineCount ? state.online.slice(0, 2).map(x => x.name).join(', ') + (state.onlineCount > 2 ? ` 외 ${state.onlineCount - 2}명` : '') : '함께 시장을 읽는 공간'));
+    }
+    const discNote = panel.querySelector('.disconnected-note');
+    if (!state.demo && !state.connected) {
+      if (!discNote) existingMessages.before(E('div', {class: 'disconnected-note'}, state.user.mustChangePassword ? '비밀번호 변경 후 대화방을 이용할 수 있습니다.' : '실시간 연결을 기다리고 있습니다. 연결 후 메시지를 보낼 수 있습니다.'));
+    } else discNote?.remove();
+    const nearBottom = forceScroll || (existingMessages.scrollHeight - existingMessages.scrollTop - existingMessages.clientHeight < 64);
+    const prevTop = existingMessages.scrollTop;
+    const recent = state.messages.slice(-100);
+    if (!recent.length) {
+      existingMessages.replaceChildren(E('div', {class: 'chat-empty'}, icon('chat'), E('p', {}, '오늘의 흐름, 함께 이야기해요.', E('br'), '첫 번째 메시지를 남겨보세요.')));
+    } else {
+      existingMessages.replaceChildren(...recent.map(chatMessageNode));
+    }
+    existingMessages.scrollTop = nearBottom ? existingMessages.scrollHeight : prevTop;
+    existingInput.disabled = !canChat;
+    existingInput.placeholder = canChat ? state.demo ? '가상 메시지를 남겨보세요' : '오늘의 시장을 이야기해보세요' : `${state.threshold}명 이상 접속하면 대화할 수 있어요`;
+    const sendBtn = panel.querySelector('.chat-compose button[type="submit"]');
+    if (sendBtn) sendBtn.disabled = !canChat;
+    const help = panel.querySelector('.chat-compose-help');
+    if (help) help.textContent = state.demo ? `예시 회원 ${state.threshold}명 이상일 때 활성화 · 현재 브라우저 전용` : `접속 ${state.threshold}명 이상일 때 활성화 · Enter 전송 · 최대 1,000자`;
+    return;
+  }
+
   panel.replaceChildren(E('div', {class: 'panel-head'}, E('div', {}, E('h2', {class: 'panel-title'}, icon('chat'), '데스크 라운지'), E('div', {class: 'chat-status'}, E('i', {class: 'dot'}), status)), E('div', {class: 'chat-header-meta'}, badge(state.demo ? '가상 대화' : 'MEMBERS', state.demo ? 'amber' : ''), iconButton('close', '대화방 닫기', () => toggleChat(false), {class: 'icon-button chat-close'}))), E('div', {class: 'online-avatars'}, state.online.slice(0, 4).map(user => E('span', {class: 'online-avatar', title: `${user.name}${user.active ? ' · 최근 활동' : ' · 대기'}`}, String(user.name || '?').slice(0, 1))), E('span', {class: 'online-names'}, state.onlineCount ? state.online.slice(0, 2).map(x => x.name).join(', ') + (state.onlineCount > 2 ? ` 외 ${state.onlineCount - 2}명` : '') : '함께 시장을 읽는 공간')));
   if (!state.demo && !state.connected) panel.append(E('div', {class: 'disconnected-note'}, state.user.mustChangePassword ? '비밀번호 변경 후 대화방을 이용할 수 있습니다.' : '실시간 연결을 기다리고 있습니다. 연결 후 메시지를 보낼 수 있습니다.'));
   const messages = E('div', {class: 'chat-messages', id: 'chat-messages', role: 'log', 'aria-live': 'polite', 'aria-label': state.demo ? '가상 대화 기록' : '회원 대화 기록'});
   if (!state.messages.length) messages.append(E('div', {class: 'chat-empty'}, icon('chat'), E('p', {}, '오늘의 흐름, 함께 이야기해요.', E('br'), '첫 번째 메시지를 남겨보세요.')));
-  else state.messages.slice(-100).forEach(message => messages.append(E('article', {class: `chat-message ${message.userId === state.user.id || message.id?.startsWith('demo-own-') ? 'own' : ''}`}, E('div', {class: 'avatar'}, String(message.name || '회원').slice(0, 1)), E('div', {class: 'chat-message-body'}, E('div', {class: 'chat-message-header'}, E('span', {}, message.name || '회원'), E('time', {datetime: message.createdAt || ''}, message.createdAt ? shortTime(message.createdAt) : '예시')), E('p', {class: 'chat-text'}, message.text || '')))));
+  else state.messages.slice(-100).forEach(message => messages.append(chatMessageNode(message)));
   const textarea = E('textarea', {id: 'chat-input', 'aria-label': state.demo ? '가상 대화 입력' : '대화 메시지', placeholder: canChat ? state.demo ? '가상 메시지를 남겨보세요' : '오늘의 시장을 이야기해보세요' : `${state.threshold}명 이상 접속하면 대화할 수 있어요`, maxlength: 1000, rows: 1, disabled: !canChat, onInput: event => { state.chatDraft = event.target.value; }, onKeydown: event => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); sendChat(); } }});
   textarea.value = state.chatDraft;
   const form = E('form', {class: 'chat-compose', onSubmit: event => { event.preventDefault(); sendChat(); }}, E('div', {class: 'chat-compose-row'}, textarea, E('button', {type: 'submit', class: 'icon-button', 'aria-label': state.demo ? '가상 메시지 보내기' : '메시지 보내기', disabled: !canChat}, icon('send'))), E('p', {class: 'chat-compose-help'}, state.demo ? `예시 회원 ${state.threshold}명 이상일 때 활성화 · 현재 브라우저 전용` : `접속 ${state.threshold}명 이상일 때 활성화 · Enter 전송 · 최대 1,000자`));
   panel.append(messages, form);
   if (state.demo) panel.append(E('div', {class: 'chat-mode-label'}, '가상 대화 · 다른 사용자에게 전달되거나 서버에 저장되지 않습니다.'));
-  const count = document.querySelector('#chat-toggle-count'); if (count) count.textContent = state.onlineCount;
   messages.scrollTop = messages.scrollHeight;
-  if (activeInput && canChat) { textarea.focus(); if (activeSelection !== null) textarea.setSelectionRange(activeSelection, activeSelection); }
 }
 function sendChat() {
   const text = state.chatDraft.trim();
@@ -1555,7 +2082,8 @@ function sendChat() {
   if (state.onlineCount < state.threshold) { toast(`${state.threshold}명 이상 접속해야 대화할 수 있습니다.`, true); return; }
   if (state.demo) {
     state.messages.push({id: `demo-own-${crypto.randomUUID()}`, userId: state.user.id, name: state.user.name, text, createdAt: new Date().toISOString()});
-    state.chatDraft = ''; renderChat(); return;
+    state.chatDraft = ''; const input = document.querySelector('#chat-input'); if (input) input.value = '';
+    renderChat(true); return;
   }
   if (state.ws?.readyState !== WebSocket.OPEN) { toast('실시간 연결을 확인해 주세요.', true); return; }
   state.ws.send(JSON.stringify({type: 'chat', text}));
@@ -1575,7 +2103,8 @@ function connectChat() {
     if (generation !== state.sessionGeneration) return;
     let data; try { data = JSON.parse(event.data); } catch { return; }
     if (data.type === 'state') { state.online = Array.isArray(data.online) ? data.online : []; state.onlineCount = Number.isFinite(data.count) ? data.count : state.online.length; state.threshold = Number.isInteger(data.threshold) ? data.threshold : state.threshold; if (Array.isArray(data.messages)) state.messages = data.messages; renderChat(); }
-    if (data.type === 'message' && data.message) { if (!state.messages.some(item => item.id === data.message.id)) state.messages.push(data.message); renderChat(); }
+    if (data.type === 'message' && data.message) { if (!state.messages.some(item => item.id === data.message.id)) state.messages.push(data.message); renderChat(data.message.userId === state.user?.id); }
+    if (data.type === 'message_deleted' && data.id) { state.messages = state.messages.filter(item => item.id !== data.id); renderChat(); }
     if (data.type === 'error' || data.error) toast(data.error || data.message || '메시지를 보내지 못했습니다.', true);
   });
   ws.addEventListener('close', event => {
@@ -1631,7 +2160,7 @@ function replaceFuturesSection(current, next) {
   if (coinSearch) next.querySelector('[data-coin-search]')?.focus({preventScroll:true});
 }
 async function autoRefreshFutures(scope = 'indices') {
-  if (document.hidden || !state.user || state.demo || !['overview','markets'].includes(state.view)) return;
+  if (navigator.onLine === false || document.hidden || !state.user || state.demo || !['overview','markets'].includes(state.view)) return;
   const generation = state.sessionGeneration;
   await loadFutures(scope);
   if (generation !== state.sessionGeneration) return;
@@ -1648,10 +2177,11 @@ async function autoRefreshFutures(scope = 'indices') {
     replaceFuturesSection(document.getElementById('us-stock-panel'),renderLeaders());
   }
   refreshDataState();
+  refreshWatchlistUI();
 }
 let koreaRequest = null;
 async function autoRefreshKorea() {
-  if (document.hidden || !state.user || state.demo || state.user.mustChangePassword
+  if (navigator.onLine === false || document.hidden || !state.user || state.demo || state.user.mustChangePassword
     || !['overview','markets'].includes(state.view) || !koreaOpen()) return;
   const generation = state.sessionGeneration;
   if (koreaRequest === generation) return;
@@ -1669,6 +2199,7 @@ async function autoRefreshKorea() {
     renderQuotes().querySelector('#metrics-korea'));
   if (state.view === 'markets' && !document.querySelector('[role="dialog"]')) renderMarketRows();
   refreshDataState();
+  refreshWatchlistUI();
 }
 async function loadCalendar() {
   const generation = state.sessionGeneration;
@@ -1714,10 +2245,21 @@ async function initialize() {
   state.status = results[0].status === 'fulfilled' ? results[0].value : {error: true};
   if (results[1].status === 'fulfilled' && results[1].value.user) {
     state.user = results[1].value.user; state.market = defaultMarket(); state.sessionGeneration++;
+    const initialView = viewFromPath(location.pathname);
+    const navItem = navigation.find(x => x.id === initialView);
+    state.view = navItem && (!navItem.admin || state.user.role === 'admin') ? initialView : 'overview';
     renderDesk(); await loadDashboard();
     if (state.user?.mustChangePassword) passwordModal(true);
   } else renderWelcome(location.pathname === '/setup' && state.status.setupAvailable && !state.status.initialized ? 'setup' : 'pin');
+  if (typeof navigator !== 'undefined' && navigator.serviceWorker && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('/sw.js').catch(() => {});
+  }
 }
+window.addEventListener('popstate', () => {
+  if (!state.user || state.demo) return;
+  const target = viewFromPath(location.pathname);
+  if (target !== state.view) navigate(target, false);
+});
 document.addEventListener('visibilitychange', heartbeat);
 ['pointerdown', 'keydown', 'touchstart'].forEach(event => document.addEventListener(event, () => { state.lastActivity = Date.now(); }, {passive: true}));
 document.addEventListener('keydown', event => { if (event.key === 'Escape') { if (state.chatOpen) toggleChat(false); if (state.menuOpen) toggleMenu(); } });
@@ -1725,14 +2267,13 @@ window.addEventListener('pagehide', () => { if (state.ws?.readyState === WebSock
 // Refresh the visible market cards every five minutes without resetting the page.
 let marketAutoRefreshBusy=false;
 async function autoRefreshMarket() {
-  if (marketAutoRefreshBusy || document.hidden || !state.user || state.demo) return;
+  if (navigator.onLine === false || marketAutoRefreshBusy || document.hidden || !state.user || state.demo) return;
   if (!['overview','markets','outlooks'].includes(state.view)) return;
   marketAutoRefreshBusy=true;
   try {
     await loadMarket();
     if(state.view==='overview') {
-      const current=document.querySelector('.quote-overview-panel');
-      if(current) current.replaceWith(renderQuotes());
+      replaceFuturesSection(document.querySelector('.quote-overview-panel'), renderQuotes());
       updateBriefing();
       refreshOutlookPanel();
     } else if(state.view==='outlooks') {
@@ -1740,11 +2281,15 @@ async function autoRefreshMarket() {
       if (impact && !impact.contains(document.activeElement)) impact.replaceWith(renderImpact());
       refreshOutlookPanel();
     } else if(state.view==='markets') {
-      // Avoid replacing an open index-chart dialog or interrupting navigation.
-      if(!document.querySelector('[role="dialog"]')) renderView();
+      // Patch rows only so the active search input is never destroyed mid-typing.
+      if(!document.querySelector('[role="dialog"]')) {
+        renderMarketRows();
+        replaceFuturesSection(document.getElementById('us-sector-panel'), renderSectors());
+        replaceFuturesSection(document.getElementById('us-stock-panel'), renderLeaders());
+      }
     }
   } catch (_) { refreshKoreaChart?.(true); /* Keep the last observed data. */ }
-  finally { refreshDataState(); marketAutoRefreshBusy=false; }
+  finally { refreshDataState(); refreshWatchlistUI(); marketAutoRefreshBusy=false; }
 }
 function refreshOutlookPanel() {
   const panel = document.querySelector('#outlook-panel');

@@ -110,13 +110,34 @@ function domesticInput(quote) {
     observedAt: field(quote.observedAt, 40), source: field(quote.source, 150),
   } : null;
 }
-function snapshotInput(market) {
+const MAJOR_FX_IDS = new Set(['usdkrw', 'jpykrw', 'eurkrw', 'cnykrw', 'gbpkrw', 'chfkrw', 'audkrw', 'hkdkrw']);
+function calendarEventsInput(calendar) {
+  const rows = Array.isArray(calendar?.events) ? calendar.events : [];
+  const cutoff = Date.now() + 14 * 86_400_000;
+  return rows
+    .filter(ev => {
+      const ts = ev?.at ? Date.parse(ev.at) : ev?.date ? Date.parse(`${ev.date}T00:00:00Z`) : Number.NaN;
+      return Number.isFinite(ts) && ts <= cutoff;
+    })
+    .slice(0, 8)
+    .map(ev => ({
+      name: field(ev.name, 80),
+      at: field(ev.at || ev.date, 40),
+      country: field(ev.country, 12),
+      importance: number(ev.importance),
+      description: field(ev.description, 120),
+    }));
+}
+function snapshotInput(market, calendar = null) {
+  const allQuotes = Array.isArray(market?.quotes) ? market.quotes : [];
+  const coreQuotes = allQuotes.filter(q => q?.group !== 'fx' || MAJOR_FX_IDS.has(q.id));
+  const pensionKospi = allQuotes.find(q => q?.id === 'kr_pension_kospi' && q.value !== null && !q.deploymentBackup);
+  const pensionKosdaq = allQuotes.find(q => q?.id === 'kr_pension_kosdaq' && q.value !== null && !q.deploymentBackup);
   return {
-    quotes: (Array.isArray(market?.quotes) ? market.quotes : []).slice(0, 50).map(quoteInput),
+    quotes: coreQuotes.slice(0, 40).map(quoteInput),
     sectors: (Array.isArray(market?.sectors) ? market.sectors : []).slice(0, 15).map(quoteInput),
     leaders: (Array.isArray(market?.leaders) ? market.leaders : []).slice(0, 15).map(quoteInput),
-    // Economic-calendar events require a verified source schema before inclusion.
-    events: [],
+    events: calendarEventsInput(calendar),
     // Deterministic, observation-only overseas-impact checklist; not a forecast.
     impact: market?.impact ? {
       method: field(market.impact.method, 80),
@@ -128,6 +149,8 @@ function snapshotInput(market) {
         kosdaq: domesticInput(market.impact.domestic?.kosdaq),
         foreignKospi: domesticInput(market.impact.domestic?.foreignKospi),
         foreignKosdaq: domesticInput(market.impact.domestic?.foreignKosdaq),
+        pensionKospi: domesticInput(pensionKospi),
+        pensionKosdaq: domesticInput(pensionKosdaq),
       },
       themes: (Array.isArray(market.impact.themes) ? market.impact.themes : []).slice(0, 6).map(theme => ({
         title: field(theme?.title, 60), state: field(theme?.state, 30),
@@ -183,10 +206,25 @@ async function storeValue(cache, request, value, ttl) {
  * changing five-minute quotes must not purchase a new analysis every five minutes.
  * Commentary retains its own dataAsOf while the surrounding quotes stay current.
  */
-export async function enrichAnalysis(market, env = {}) {
+async function doCacheGet(env, cacheKey) {
+  if (!env?.US_BRIEFING?.getByName) return null;
+  try {
+    const cached = await env.US_BRIEFING.getByName('us-markets').getAiCache(cacheKey);
+    if (!cached || !Number.isFinite(cached.expiresAt) || cached.expiresAt <= Date.now()) return null;
+    if (cached.failure) return cached;
+    if (!validAnalysis(cached.content) || !plain(cached.generatedAt, 50)) return null;
+    return cached;
+  } catch { return null; }
+}
+async function doCachePut(env, cacheKey, value) {
+  if (!env?.US_BRIEFING?.getByName) return;
+  try { await env.US_BRIEFING.getByName('us-markets').putAiCache(cacheKey, value); } catch {}
+}
+
+export async function enrichAnalysis(market, env = {}, calendar = null) {
   if (!env.OPENAI_API_KEY) return ruleResult(market, 'unconfigured', 'AI 분석 키가 연결되지 않아 관측 자료의 규칙 기반 해석을 표시합니다.');
   if (!isRecord(market)) return market;
-  const input = snapshotInput(market);
+  const input = snapshotInput(market, calendar);
   if (!input.quotes.some(quote => quote.value !== null && quote.observedAt && quote.status !== 'missing' && quote.status !== 'stale')) {
     return ruleResult(market, 'insufficient_data', '유효한 최신 관측 자료가 부족하여 AI 분석을 생성하지 않았습니다.');
   }
@@ -211,8 +249,8 @@ export async function enrichAnalysis(market, env = {}) {
   }
   const job = (async () => {
     const cache = edgeCache();
-    // Edge cache retains the cooldown across isolate restarts in the same colo.
-    const saved = await cachedValue(cache,latestRequest) || await cachedValue(cache,cacheRequest);
+    // Shared DO cooldown (works globally and on workers.dev) + edge cache fallback.
+    const saved = await doCacheGet(env, providerKey) || await cachedValue(cache,latestRequest) || await cachedValue(cache,cacheRequest);
     if (saved) {
       memory.set(key,saved);
       latestMemory.set(providerKey,saved);
@@ -222,6 +260,8 @@ export async function enrichAnalysis(market, env = {}) {
     const controller = new AbortController();
     const timer = setTimeout(()=>controller.abort(),TIMEOUT_MS);
     let value;
+    let failReason = 'unknown';
+    let failStatus = null;
     try {
       const response = await fetch(ENDPOINT, {
         method:'POST',redirect:'error',signal:controller.signal,
@@ -233,20 +273,36 @@ export async function enrichAnalysis(market, env = {}) {
           response_format:{type:'json_schema',json_schema:{name:'market_desk_analysis',strict:true,schema}},
         }),
       });
-      if (!response.ok || Number(response.headers.get('content-length')) > 80000) throw new Error('provider_unavailable');
+      failStatus = response.status;
+      if (!response.ok || Number(response.headers.get('content-length')) > 80000) {
+        failReason = response.ok ? 'content_length' : `http_${response.status}`;
+        throw new Error(failReason);
+      }
       const text = await response.text();
-      if (text.length > 80000) throw new Error('response_too_large');
+      if (text.length > 80000) { failReason = 'response_too_large'; throw new Error(failReason); }
       const data = JSON.parse(text), choice=data.choices?.[0];
-      if (choice?.finish_reason !== 'stop' || choice.message?.refusal || typeof choice.message?.content !== 'string') throw new Error('incomplete');
+      if (choice?.finish_reason !== 'stop' || choice.message?.refusal || typeof choice.message?.content !== 'string') {
+        failReason = choice?.message?.refusal ? 'refusal' : 'incomplete';
+        throw new Error(failReason);
+      }
       const content=JSON.parse(choice.message.content);
-      if (!validAnalysis(content)) throw new Error('invalid_schema');
+      if (!validAnalysis(content)) { failReason = 'invalid_schema'; throw new Error(failReason); }
       const now=Date.now();
       value={content,generatedAt:new Date(now).toISOString(),dataAsOf:market.asOf,expiresAt:now+CACHE_MS};
-      await Promise.all([storeValue(cache,cacheRequest,value,CACHE_MS),storeValue(cache,latestRequest,value,CACHE_MS)]);
-    } catch {
-      // Provider errors and response bodies may include secrets; never log them.
+      await Promise.all([
+        storeValue(cache,cacheRequest,value,CACHE_MS),
+        storeValue(cache,latestRequest,value,CACHE_MS),
+        doCachePut(env,providerKey,value),
+      ]);
+    } catch (error) {
+      // Provider errors and response bodies may include secrets; log only safe status/reason.
+      console.warn('AI analysis unavailable, using rule-based commentary', { model, reason: failReason || error?.name || 'error', status: failStatus });
       value={failure:true,expiresAt:Date.now()+FAILURE_MS};
-      await Promise.all([storeValue(cache,cacheRequest,value,FAILURE_MS),storeValue(cache,latestRequest,value,FAILURE_MS)]);
+      await Promise.all([
+        storeValue(cache,cacheRequest,value,FAILURE_MS),
+        storeValue(cache,latestRequest,value,FAILURE_MS),
+        doCachePut(env,providerKey,value),
+      ]);
     } finally { clearTimeout(timer); }
     if (memory.size >= 24) memory.clear();
     if (latestMemory.size >= 24) latestMemory.clear();

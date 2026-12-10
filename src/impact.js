@@ -17,6 +17,13 @@ const FACTORS = {
 const STATUS_OK = new Set(['daily', 'delayed', 'live']);
 const MAX_AGE_MS = 7 * 86400000;
 const LABEL = { positive: '우호', negative: '부담', neutral: '중립' };
+const THRESHOLDS = {
+  equity: { deadband: 0.08, strong: 1.5 },
+  fx: { deadband: 0.08, strong: 0.8 },
+  rates: { deadband: 0.8, strong: 8.0 },
+  risk: { deadband: 0.8, strong: 6.0 },
+  energy: { deadband: 0.15, strong: 2.5 },
+};
 function valid(quote, now) {
   if (!quote || !STATUS_OK.has(quote.status) || quote.deploymentBackup) return false;
   if (typeof quote.value !== 'number' || !Number.isFinite(quote.value)) return false;
@@ -25,7 +32,16 @@ function valid(quote, now) {
   if (!Number.isFinite(age) || age < -5 * 60000 || age > MAX_AGE_MS) return false;
   return quote.changeUnit === (quote.group === 'rates' || quote.id === 'hyspread' ? 'bp' : '%');
 }
+function magnitudeFor(quote) {
+  const abs = Math.abs(quote.change);
+  const { deadband, strong } = THRESHOLDS[quote.group] || THRESHOLDS.equity;
+  if (abs < deadband) return 0;
+  if (abs >= strong) return 1.35;
+  if (abs < strong * 0.4) return 0.65;
+  return 1;
+}
 function direction(quote, inverse = false) {
+  if (magnitudeFor(quote) === 0) return 'neutral';
   const sign = Math.sign(quote.change) * (inverse ? -1 : 1);
   return sign > 0 ? 'positive' : sign < 0 ? 'negative' : 'neutral';
 }
@@ -41,21 +57,23 @@ function marketImpact(name, factors, indexed, now) {
   for (const [id, weight, polarity, label] of factors) {
     const quote = indexed.get(id);
     if (!valid(quote, now)) continue;
+    const magnitude = magnitudeFor(quote);
     const stance = direction(quote, polarity < 0);
     validWeight += weight;
-    score += weight * (stance === 'positive' ? 1 : stance === 'negative' ? -1 : 0);
+    score += weight * magnitude * (stance === 'positive' ? 1 : stance === 'negative' ? -1 : 0);
     drivers.push({
-      id, name: label, stance: LABEL[stance], weight,
+      id, name: label, stance: LABEL[stance], weight, magnitude,
       text: describe(quote, label), observedAt: quote.observedAt,
       source: quote.source || null, changeBasis: quote.changeBasis || null,
     });
   }
   const coverage = Number((validWeight / totalWeight).toFixed(2));
-  const strength = validWeight ? score / validWeight : 0;
+  const rawStrength = validWeight ? score / validWeight : 0;
+  const strength = Number(Math.max(-1, Math.min(1, rawStrength)).toFixed(3));
   const enough = drivers.length >= 3 && coverage >= 0.55;
   const state = !enough ? '판단 보류' : strength >= 0.3 ? '우호' : strength <= -0.3 ? '부담' : '혼재';
   return {
-    name, state, coverage, available: drivers.length, total: factors.length, drivers,
+    name, state, strength, coverage, available: drivers.length, total: factors.length, drivers,
     summary: state === '판단 보류'
       ? '해외 지표 부족'
       : state === '혼재'

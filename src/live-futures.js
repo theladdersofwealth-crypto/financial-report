@@ -18,11 +18,13 @@ async function providerJson(fetcher, venue, path, parameters) {
   const url = urls[venue] + path + '?' + new URLSearchParams(parameters);
   try {
     const response = await fetcher(url, {redirect:'manual', signal:AbortSignal.timeout(2600)});
-    if (!response.ok) {
+    if (!response.ok || Number(response.headers?.get?.('content-length') || 0) > 1_048_576) {
       await response.body?.cancel().catch(() => {});
       return {http:response.status, data:null};
     }
-    return {http:response.status, data:await response.json()};
+    const text = await response.text();
+    if (text.length > 1_048_576) return {http:response.status, data:null};
+    return {http:response.status, data:JSON.parse(text)};
   } catch {
     return {http:null, data:null};
   }

@@ -2,7 +2,7 @@ import { DeskRoom } from './room.js';
 import { getMarket, refreshMarket } from './market.js';
 import { getCalendar } from './calendar.js';
 import { enrichAnalysis } from './analysis.js';
-import { searchInstrument } from './instrument-search.js';
+import { searchInstrument, searchInstrumentChart, suggestInstruments } from './instrument-search.js';
 import { loadLiveFuturesChart } from './live-futures.js';
 import { koreaBriefingQuotes } from './briefing.js';
 import { koreaSessionOpen } from './kis.js';
@@ -17,10 +17,25 @@ const SECURITY_HEADERS = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
 };
 
-function protect(response, isApi) {
+const userBuckets = new Map();
+function allowUserRequest(bucketKey, limit, windowMs) {
+  const now = Date.now();
+  const entry = userBuckets.get(bucketKey);
+  if (!entry || now - entry.start >= windowMs) {
+    if (userBuckets.size > 2000) userBuckets.clear();
+    userBuckets.set(bucketKey, { start: now, count: 1 });
+    return true;
+  }
+  if (entry.count >= limit) return false;
+  entry.count++;
+  return true;
+}
+
+function protect(response, isApi, isHttps = false) {
   if (response.status === 101) return response;
   const headers = new Headers(response.headers);
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) headers.set(name, value);
+  if (isHttps) headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   if (isApi) headers.set('Cache-Control', 'no-store');
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
@@ -88,74 +103,108 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const isApi = url.pathname.startsWith('/api/');
+    const isHttps = url.protocol === 'https:';
     try {
       if (url.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
         url.protocol = 'https:';
         return Response.redirect(url.toString(), 308);
       }
       if (isApi) {
-        if (!env.DESK) return protect(Response.json({ error: '서버 저장소가 아직 연결되지 않았습니다.' }, { status: 503 }), true);
+        if (!env.DESK) return protect(Response.json({ error: '서버 저장소가 아직 연결되지 않았습니다.' }, { status: 503 }), true, isHttps);
         const room = env.DESK.get(env.DESK.idFromName('global-market-desk'));
+        if (url.pathname === '/api/admin/refresh') {
+          const origin = request.headers.get('Origin');
+          if (!origin || origin !== url.origin) return protect(Response.json({ error: '동일한 사이트에서만 요청할 수 있습니다.' }, { status: 403 }), true, isHttps);
+          if (request.method !== 'POST') return protect(Response.json({ error: '허용되지 않은 요청입니다.' }, { status: 405 }), true, isHttps);
+          const authUrl = new URL(request.url);
+          authUrl.pathname = '/api/me';
+          const authResponse = await room.fetch(new Request(authUrl, { headers: request.headers }));
+          if (!authResponse.ok) return protect(authResponse, true, isHttps);
+          const { user } = await authResponse.json();
+          if (user.role !== 'admin') return protect(Response.json({ error: '관리자 권한이 필요합니다.' }, { status: 403 }), true, isHttps);
+          const [market, calendar] = await Promise.all([refreshMarket(env), getCalendar().catch(() => null)]);
+          const [analysis, briefing] = await Promise.all([enrichAnalysis(market, env, calendar), getKoreaBriefing(env, market)]);
+          return protect(Response.json({...analysis, briefing}), true, isHttps);
+        }
         if (['/api/market','/api/calendar','/api/instrument','/api/futures','/api/korea'].includes(url.pathname)) {
           const authUrl = new URL(request.url);
           authUrl.pathname = '/api/me';
           const authResponse = await room.fetch(new Request(authUrl, { headers: request.headers }));
-          if (!authResponse.ok) return protect(authResponse, true);
+          if (!authResponse.ok) return protect(authResponse, true, isHttps);
           const { user } = await authResponse.json();
-          if (user.mustChangePassword) return protect(Response.json({ error: '임시 비밀번호를 먼저 변경해 주세요.' }, { status: 403 }), true);
-          if (request.method !== 'GET') return protect(Response.json({ error: '허용되지 않은 요청입니다.' }, { status: 405 }), true);
+          if (user.mustChangePassword) return protect(Response.json({ error: '임시 비밀번호를 먼저 변경해 주세요.' }, { status: 403 }), true, isHttps);
+          if (request.method !== 'GET') return protect(Response.json({ error: '허용되지 않은 요청입니다.' }, { status: 405 }), true, isHttps);
           if (url.pathname === '/api/futures') {
             const id = url.searchParams.get('id');
             const period = url.searchParams.get('period');
             const venue = url.searchParams.get('venue');
             const scope = url.searchParams.get('scope') || 'indices';
-            if (!['indices','extended'].includes(scope)) return protect(Response.json({status:'invalid'}, {status:400}), true);
-            const result = id !== null || period !== null || venue !== null
+            if (!['indices','extended'].includes(scope)) return protect(Response.json({status:'invalid'}, {status:400}), true, isHttps);
+            const isChart = id !== null || period !== null || venue !== null;
+            if (isChart && !allowUserRequest(`futures-chart:${user.id}`, 50, 60_000)) {
+              return protect(Response.json({ error: '차트 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.' }, { status: 429 }), true, isHttps);
+            }
+            const result = isChart
               ? await loadLiveFuturesChart(env, id, period, venue)
               : await futuresSnapshot(env, scope);
-            return protect(Response.json(result, {status: result.status === 'invalid' ? 400 : 200}), true);
+            return protect(Response.json(result, {status: result.status === 'invalid' ? 400 : 200}), true, isHttps);
           }
-          if (url.pathname === '/api/korea') return protect(Response.json(await koreaSnapshot(env)), true);
-          if (url.pathname === '/api/calendar') return protect(Response.json(await getCalendar()), true);
+          if (url.pathname === '/api/korea') return protect(Response.json(await koreaSnapshot(env)), true, isHttps);
+          if (url.pathname === '/api/calendar') return protect(Response.json(await getCalendar()), true, isHttps);
           if (url.pathname === '/api/instrument') {
             const market=url.searchParams.get('market')||'';
+            if (url.searchParams.get('suggest') === '1') {
+              const q = url.searchParams.get('q') || '';
+              return protect(Response.json({ status: 'ok', items: suggestInstruments(market, q) }), true, isHttps);
+            }
+            if (!allowUserRequest(`instrument:${user.id}`, 40, 60_000)) {
+              return protect(Response.json({ status: 'rate_limited', message: '종목 조회 요청이 너무 많습니다. 잠시 후 다시 시도해 주세요.' }, { status: 429 }), true, isHttps);
+            }
             const symbol=url.searchParams.get('symbol')||'';
             const exchange=url.searchParams.get('exchange')||'';
+            if (url.searchParams.get('chart') === '1') {
+              const result = await searchInstrumentChart(env, market, symbol, exchange);
+              return protect(Response.json(result, { status: result.status === 'invalid' ? 400 : 200 }), true, isHttps);
+            }
             const result=await searchInstrument(env,market,symbol,exchange);
-            return protect(Response.json(result,{status:result.status==='invalid'?400:200}),true);
+            return protect(Response.json(result,{status:result.status==='invalid'?400:200}),true, isHttps);
           }
-          const market = await getMarket(env);
-          const [analysis, briefing] = await Promise.all([enrichAnalysis(market, env), getKoreaBriefing(env, market)]);
-          return protect(Response.json({...analysis, briefing}), true);
+          const [market, calendar] = await Promise.all([getMarket(env), getCalendar().catch(() => null)]);
+          const [analysis, briefing] = await Promise.all([enrichAnalysis(market, env, calendar), getKoreaBriefing(env, market)]);
+          return protect(Response.json({...analysis, briefing}), true, isHttps);
         }
-        return protect(await room.fetch(request), true);
+        return protect(await room.fetch(request), true, isHttps);
       }
-      if (!env.ASSETS) return protect(new Response('Static assets are not configured.', { status: 503 }), false);
+      if (!env.ASSETS) return protect(new Response('Static assets are not configured.', { status: 503 }), false, isHttps);
       let response = await env.ASSETS.fetch(request);
       if (response.status === 404 && request.method === 'GET' && !url.pathname.split('/').pop().includes('.')) {
         const indexUrl = new URL(request.url);
         indexUrl.pathname = '/index.html';
         response = await env.ASSETS.fetch(new Request(indexUrl, request));
       }
-      return protect(response, false);
+      return protect(response, false, isHttps);
     } catch (error) {
       console.error('Request failed', error?.name || 'Error');
-      return protect(Response.json({ error: '요청 처리 중 문제가 발생했습니다. 잠시 후 다시 시도해 주세요.' }, { status: 500 }), isApi);
+      return protect(Response.json({ error: '요청 처리 중 문제가 발생했습니다. 잠시 후 다시 시도해 주세요.' }, { status: 500 }), isApi, isHttps);
     }
   },
   async scheduled(controller, env, ctx) {
     const time = new Date(controller.scheduledTime);
     const refreshMarketNow = time.getUTCMinutes() === 0 && [7, 23].includes(time.getUTCHours());
+    const tasks = [];
     if (refreshMarketNow) {
-      ctx.waitUntil(refreshMarket(env).then(market =>
-        Promise.all([enrichAnalysis(market, env), getKoreaBriefing(env, market)])));
+      tasks.push(Promise.all([refreshMarket(env), getCalendar().catch(() => null)]).then(([market, calendar]) =>
+        Promise.all([enrichAnalysis(market, env, calendar), getKoreaBriefing(env, market)])));
     } else if (controller.cron === FUTURES_CHECK_CRON) {
-      ctx.waitUntil(Promise.all([
-        refreshBriefingIfDue(env),
+      tasks.push(refreshBriefingIfDue(env));
+    }
+    if (controller.cron === FUTURES_CHECK_CRON || refreshMarketNow) {
+      tasks.push(
         koreaSnapshot(env,true),
         futuresSnapshot(env,'indices',true),
         futuresSnapshot(env,'extended',true),
-      ]));
+      );
     }
+    if (tasks.length) ctx.waitUntil(Promise.all(tasks));
   }
 };

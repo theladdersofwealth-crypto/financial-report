@@ -6,8 +6,8 @@
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#172b43",
-  "theme_color": "#172b43",
+  "background_color": "#14283f",
+  "theme_color": "#14283f",
   "icons": [
     {
       "src": "/icons/marketdesk-192.png",
@@ -17,7 +17,8 @@
     {
       "src": "/icons/marketdesk-512.png",
       "sizes": "512x512",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any maskable"
     }
   ]
 }

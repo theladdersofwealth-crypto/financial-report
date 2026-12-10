@@ -57,8 +57,23 @@ export class MarketBriefing extends DurableObject {
 
   #currentWindow(saved) {
     const now = Date.now();
-    return saved?.insight && saved.windowStart === briefingWindow(now).windowStart
-      && (!saved.missing.length || now - Date.parse(saved.generatedAt) < 5 * 60000);
+    if (!saved?.insight) return false;
+    const age = now - Date.parse(saved.generatedAt);
+    // During active KRX trading hours, refresh every 30 minutes instead of freezing for 4 hours.
+    if (koreaSessionOpen(now) && age >= 30 * 60_000) return false;
+    return saved.windowStart === briefingWindow(now).windowStart
+      && (!saved.missing.length || age < 5 * 60_000);
+  }
+
+  async getAiCache(cacheKey) {
+    if (typeof cacheKey !== 'string' || !cacheKey) return null;
+    const saved = await this.ctx.storage.get(`ai-cache:${cacheKey}`);
+    return saved?.expiresAt > Date.now() ? saved : null;
+  }
+
+  async putAiCache(cacheKey, value) {
+    if (typeof cacheKey !== 'string' || !cacheKey || !value) return;
+    await this.ctx.storage.put(`ai-cache:${cacheKey}`, value);
   }
 
   async needsRefresh() {
@@ -74,8 +89,14 @@ export class MarketBriefing extends DurableObject {
   }
 
   async #publish(quotes) {
-    const futures = await this.latestFutures().catch(() => ({quotes:[]}));
-    const briefing = buildKoreaBriefing([...quotes, ...koreaBriefingQuotes(futures.quotes)], Date.now());
+    const [futures, intraday] = await Promise.all([
+      this.latestFutures().catch(() => ({quotes:[]})),
+      koreaSessionOpen() ? this.latestKorea().catch(() => ({quotes:[]})) : Promise.resolve({quotes:[]}),
+    ]);
+    const merged = new Map(quotes.map(q => [q.id, q]));
+    for (const q of koreaBriefingQuotes(intraday.quotes)) merged.set(q.id, q);
+    for (const q of koreaBriefingQuotes(futures.quotes)) merged.set(q.id, q);
+    const briefing = buildKoreaBriefing([...merged.values()], Date.now());
     await this.ctx.storage.put(KOREA_BRIEFING_KEY, briefing);
     console.info('Korea market briefing refreshed', {
       generatedAt:briefing.generatedAt, nextUpdateAt:briefing.nextUpdateAt,
